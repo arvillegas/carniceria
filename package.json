@@ -1,0 +1,15 @@
+{
+  "name": "carniceria-suprema",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sistema Integral Web para Carnicería Suprema (React + Node.js + PostgreSQL + Agente de Voz)",
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix frontend install",
+    "build": "npm --prefix backend install && npm --prefix frontend install && npm --prefix frontend run build",
+    "db:init": "npm --prefix backend run db:init",
+    "start": "node backend/src/index.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

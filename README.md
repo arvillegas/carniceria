@@ -49,3 +49,21 @@ Abre `http://localhost:5180` en tu navegador.
 | Administrador | `admin` | `admin123` |
 | Cajero / Ventas | `cajero` | `cajero123` |
 | Almacén | `almacen` | `almacen123` |
+
+## Despliegue Online (Pruebas en la Nube)
+
+### Opción A: Todo en un solo servicio en Render (Recomendado — 1 URL, HTTPS y sin CORS)
+1. Crea tu base de datos en **Neon.tech** e inicialízala con `DATABASE_URL="<tu_url_neon>" npm run db:init`.
+2. En **Render** → **New +** → **Blueprint** (o **Web Service**) conecta el repositorio `arvillegas/carniceria`.
+   - `render.yaml` configura automáticamente:
+     - **Build Command**: `npm run build`
+     - **Start Command**: `npm start`
+     - **Health Check**: `/api/health`
+3. Agrega la variable de entorno `DATABASE_URL` con tu string de conexión de Neon.tech y despliega.
+   *(Al usar HTTPS en Render, el micrófono del agente de voz **Suprema** funciona incluso desde celulares y tablets).*
+
+### Opción B: Frontend en Vercel + Backend en Render/Railway
+1. **Backend**: despliega la carpeta `backend/` con `DATABASE_URL`, `JWT_SECRET` y `CORS_ORIGIN=https://tu-app.vercel.app`.
+2. **Frontend**: importa en **Vercel** seleccionando Root Directory = `frontend`, y agrega la variable de entorno:
+   - `VITE_API_URL=https://tu-backend.onrender.com/api`
+   *(Ya incluye `frontend/vercel.json` para que todas las rutas de React Router funcionen sin 404).*

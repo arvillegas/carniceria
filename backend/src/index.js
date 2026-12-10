@@ -1,8 +1,11 @@
 require('dotenv').config();
+const path = require('path');
+const fs = require('fs');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
+const pool = require('./db/pool');
 
 const authRoutes = require('./routes/auth');
 const dashboardRoutes = require('./routes/dashboard');
@@ -18,13 +21,49 @@ const paymentsRoutes = require('./routes/payments');
 const app = express();
 const PORT = process.env.PORT || 4100;
 
-app.use(helmet());
-app.use(cors());
-app.use(express.json({ limit: '5mb' }));
-app.use(morgan('dev'));
+app.set('trust proxy', 1);
 
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', service: 'carniceria-api', timestamp: new Date().toISOString() });
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+  })
+);
+
+// Dynamic CORS: supports comma-separated CORS_ORIGIN env var, or allows all if unset
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin: allowedOrigins.length === 0 ? true : allowedOrigins,
+    credentials: true,
+  })
+);
+
+app.use(express.json({ limit: '5mb' }));
+app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
+
+app.get('/api/health', async (req, res) => {
+  try {
+    const dbRes = await pool.query('SELECT NOW() AS db_time');
+    res.json({
+      status: 'ok',
+      service: 'carniceria-api',
+      database: 'connected',
+      db_time: dbRes.rows[0].db_time,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(500).json({
+      status: 'error',
+      service: 'carniceria-api',
+      database: 'disconnected',
+      error: err.message,
+    });
+  }
 });
 
 app.use('/api/auth', authRoutes);
@@ -38,6 +77,26 @@ app.use('/api/expenses', expensesRoutes);
 app.use('/api/suppliers', suppliersRoutes);
 app.use('/api/payments', paymentsRoutes);
 
+// Optional full-stack static serving (ideal for single-service deploy on Render/Railway)
+const frontendDistPath = path.resolve(__dirname, '../../frontend/dist');
+const shouldServeFrontend =
+  process.env.SERVE_FRONTEND === 'true' ||
+  (process.env.NODE_ENV === 'production' && fs.existsSync(frontendDistPath));
+
+if (shouldServeFrontend && fs.existsSync(frontendDistPath)) {
+  app.use(express.static(frontendDistPath));
+  app.get(/^\/(?!api).*/, (req, res) => {
+    res.sendFile(path.join(frontendDistPath, 'index.html'));
+  });
+} else {
+  app.get('/', (req, res) => {
+    res.json({
+      service: 'Carnicería Suprema API',
+      health: '/api/health',
+    });
+  });
+}
+
 // Global error handler
 app.use((err, req, res, next) => {
   console.error('API Error:', err);
@@ -46,6 +105,6 @@ app.use((err, req, res, next) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`Carnicería API running on http://localhost:${PORT}`);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Carnicería Suprema API running on port ${PORT}`);
 });
