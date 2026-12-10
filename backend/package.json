@@ -4,6 +4,7 @@
   "description": "",
   "main": "src/index.js",
   "scripts": {
+    "build": "npm install",
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "db:init": "node src/db/init.js"
