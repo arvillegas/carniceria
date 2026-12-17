@@ -9,8 +9,11 @@ import {
   findBestMatch,
   stripWakeWord,
 } from '../utils/spanishParser';
+import { playWakeChime, playAcceptChime, playStandbyChime } from '../utils/voiceAudio';
 
 const VoiceAgentContext = createContext(null);
+
+const ARMED_TIMEOUT_MS = 5000; // 5 seconds waiting for command after "Suprema" / "Torito"
 
 function speakableMoney(amount) {
   const num = Number(amount || 0);
@@ -41,14 +44,13 @@ export function VoiceAgentProvider({ children }) {
   const isSupported = Boolean(SpeechRecognitionAPI);
 
   // Public UI State
-  const [voiceStatus, setVoiceStatus] = useState('off'); // 'off' | 'standby' | 'active'
+  // voiceStatus: 'off' | 'standby' | 'armed' | 'active'
+  const [voiceStatus, setVoiceStatus] = useState('off');
   const [voiceMode, setVoiceMode] = useState('pos'); // 'pos' | 'inventory'
   const [expectingSlot, setExpectingSlot] = useState(null);
-  // expectingSlot values:
-  // null | 'pos_product' | 'pos_qty' | 'pos_payment_amount' | 'pos_confirm_checkout'
-  // | 'inv_product' | 'inv_details'
   const [pendingDraft, setPendingDraft] = useState(null);
   const [interimTranscript, setInterimTranscript] = useState('');
+  const [bufferedTranscript, setBufferedTranscript] = useState('');
   const [lastHeard, setLastHeard] = useState('');
   const [lastReply, setLastReply] = useState('');
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -57,7 +59,12 @@ export function VoiceAgentProvider({ children }) {
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [commandLog, setCommandLog] = useState([]);
 
-  // Synced Refs for native SpeechRecognition callbacks
+  // Configurable pause buffer between spoken command segments (ms)
+  const [pauseDelayMs, setPauseDelayMs] = useState(750);
+  // Live countdown (0..5000 ms) while in 'armed' state after saying Suprema/Torito
+  const [armedRemainingMs, setArmedRemainingMs] = useState(0);
+
+  // Synced Refs for native SpeechRecognition & timers
   const statusRef = useRef('off');
   const modeRef = useRef('pos');
   const expectingRef = useRef(null);
@@ -65,21 +72,35 @@ export function VoiceAgentProvider({ children }) {
   const isSpeakingRef = useRef(false);
   const suppressUntilRef = useRef(0);
   const voiceMutedRef = useRef(false);
+  const pauseDelayRef = useRef(750);
   const recognitionRef = useRef(null);
   const restartTimerRef = useRef(null);
   const locationRef = useRef(location.pathname);
 
-  // Page Bridges (registered by PosSalesPage & ProductsInventoryPage)
+  // Utterance aggregation buffer refs
+  const utteranceBufferRef = useRef('');
+  const flushTimerRef = useRef(null);
+
+  // 5-second armed countdown refs
+  const armedDeadlineRef = useRef(0);
+  const armedIntervalRef = useRef(null);
+  const resumeArmedAfterTtsRef = useRef(false);
+
+  // Page Bridges
   const posBridgeRef = useRef(null);
   const invBridgeRef = useRef(null);
 
-  // Cached catalog for fast matching even across routes
+  // Cached catalog
   const productsCacheRef = useRef([]);
   const customersCacheRef = useRef([]);
 
   useEffect(() => {
     locationRef.current = location.pathname;
   }, [location.pathname]);
+
+  useEffect(() => {
+    pauseDelayRef.current = pauseDelayMs;
+  }, [pauseDelayMs]);
 
   const updateStatus = useCallback((next) => {
     statusRef.current = next;
@@ -103,10 +124,80 @@ export function VoiceAgentProvider({ children }) {
 
   const appendLog = useCallback((speaker, text) => {
     setCommandLog((prev) => [
-      { id: Date.now() + Math.random(), speaker, text, time: new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) },
+      {
+        id: Date.now() + Math.random(),
+        speaker,
+        text,
+        time: new Date().toLocaleTimeString('es-MX', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+      },
       ...prev.slice(0, 24),
     ]);
   }, []);
+
+  // --- 5-Second Armed Window Timer ---
+  const clearArmedTimer = useCallback(() => {
+    clearInterval(armedIntervalRef.current);
+    armedIntervalRef.current = null;
+    armedDeadlineRef.current = 0;
+    resumeArmedAfterTtsRef.current = false;
+    setArmedRemainingMs(0);
+  }, []);
+
+  const startArmedCountdown = useCallback(
+    (playChime = false) => {
+      clearInterval(armedIntervalRef.current);
+      if (playChime && !voiceMutedRef.current) {
+        playWakeChime();
+      }
+      updateStatus('armed');
+
+      // If Suprema is currently speaking TTS, wait until TTS ends before ticking down the 5s!
+      if (isSpeakingRef.current) {
+        resumeArmedAfterTtsRef.current = true;
+        setArmedRemainingMs(ARMED_TIMEOUT_MS);
+        return;
+      }
+
+      armedDeadlineRef.current = Date.now() + ARMED_TIMEOUT_MS;
+      setArmedRemainingMs(ARMED_TIMEOUT_MS);
+
+      armedIntervalRef.current = setInterval(() => {
+        if (statusRef.current !== 'armed') {
+          clearInterval(armedIntervalRef.current);
+          armedIntervalRef.current = null;
+          setArmedRemainingMs(0);
+          return;
+        }
+        // Pause countdown while user is actively speaking or TTS is talking
+        if (isSpeakingRef.current || utteranceBufferRef.current) {
+          armedDeadlineRef.current = Date.now() + ARMED_TIMEOUT_MS;
+          setArmedRemainingMs(ARMED_TIMEOUT_MS);
+          return;
+        }
+        const remaining = armedDeadlineRef.current - Date.now();
+        if (remaining <= 0) {
+          clearInterval(armedIntervalRef.current);
+          armedIntervalRef.current = null;
+          armedDeadlineRef.current = 0;
+          setArmedRemainingMs(0);
+          // 5 seconds elapsed without a command -> return cleanly to standby!
+          updateExpecting(null);
+          updateDraft(null);
+          updateStatus('standby');
+          if (!voiceMutedRef.current) playStandbyChime();
+          setLastReply('Tiempo de espera agotado (5s). Volví a modo espera.');
+          appendLog('suprema', 'Sin comando en 5 segundos — volví a modo espera.');
+        } else {
+          setArmedRemainingMs(remaining);
+        }
+      }, 100);
+    },
+    [appendLog, updateDraft, updateExpecting, updateStatus]
+  );
 
   const refreshCatalogCache = useCallback(async () => {
     if (!localStorage.getItem('carniceria_token')) return;
@@ -124,16 +215,26 @@ export function VoiceAgentProvider({ children }) {
   }, [user, refreshCatalogCache]);
 
   const speak = useCallback(
-    (text) => {
+    (text, { armAfterSpeak = false } = {}) => {
       setLastReply(text);
       appendLog('suprema', text);
-      if (voiceMutedRef.current || typeof window === 'undefined' || !window.speechSynthesis) return;
+
+      if (armAfterSpeak) {
+        resumeArmedAfterTtsRef.current = true;
+      }
+
+      if (voiceMutedRef.current || typeof window === 'undefined' || !window.speechSynthesis) {
+        if (armAfterSpeak && statusRef.current !== 'off') {
+          startArmedCountdown(false);
+        }
+        return;
+      }
 
       try {
         window.speechSynthesis.cancel();
         const utter = new SpeechSynthesisUtterance(text);
         utter.lang = 'es-MX';
-        utter.rate = 1.06;
+        utter.rate = 1.08;
         utter.pitch = 1.0;
 
         const voices = window.speechSynthesis.getVoices();
@@ -146,23 +247,28 @@ export function VoiceAgentProvider({ children }) {
           isSpeakingRef.current = true;
           setIsSpeaking(true);
         };
-        utter.onend = () => {
+        const finishTts = () => {
           isSpeakingRef.current = false;
           setIsSpeaking(false);
-          suppressUntilRef.current = Date.now() + 380;
+          suppressUntilRef.current = Date.now() + 420;
+          if (resumeArmedAfterTtsRef.current && statusRef.current !== 'off') {
+            resumeArmedAfterTtsRef.current = false;
+            setTimeout(() => {
+              if (statusRef.current === 'armed' || armAfterSpeak) {
+                startArmedCountdown(false);
+              }
+            }, 430);
+          }
         };
-        utter.onerror = () => {
-          isSpeakingRef.current = false;
-          setIsSpeaking(false);
-          suppressUntilRef.current = Date.now() + 250;
-        };
+        utter.onend = finishTts;
+        utter.onerror = finishTts;
         window.speechSynthesis.speak(utter);
       } catch {
         isSpeakingRef.current = false;
         setIsSpeaking(false);
       }
     },
-    [appendLog]
+    [appendLog, startArmedCountdown]
   );
 
   // Register live page bridges
@@ -234,11 +340,7 @@ export function VoiceAgentProvider({ children }) {
       });
       const updatedStock = res.data.new_stock;
 
-      await Promise.all([
-        refreshCatalogCache(),
-        refreshAlerts(),
-        invBridgeRef.current?.reload?.(),
-      ]);
+      await Promise.all([refreshCatalogCache(), refreshAlerts(), invBridgeRef.current?.reload?.()]);
 
       const parts = [];
       if (hasStockChange) {
@@ -249,6 +351,9 @@ export function VoiceAgentProvider({ children }) {
       }
       if (cost_price !== null && cost_price !== undefined) {
         parts.push(`precio costo ${speakableMoney(cost_price)}`);
+      }
+      if (wholesale_price !== null && wholesale_price !== undefined) {
+        parts.push(`precio mayoreo ${speakableMoney(wholesale_price)}`);
       }
 
       updateDraft(null);
@@ -261,59 +366,110 @@ export function VoiceAgentProvider({ children }) {
     }
   }, [refreshAlerts, refreshCatalogCache, speak, updateDraft, updateExpecting]);
 
+  // --- Stop Microphone ---
+  const stopMicrophone = useCallback(() => {
+    clearTimeout(restartTimerRef.current);
+    clearTimeout(flushTimerRef.current);
+    clearArmedTimer();
+    utteranceBufferRef.current = '';
+    setBufferedTranscript('');
+    updateStatus('off');
+    updateExpecting(null);
+    updateDraft(null);
+    setInterimTranscript('');
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+  }, [clearArmedTimer, updateDraft, updateExpecting, updateStatus]);
+
   // --- Core Command Dispatcher ---
   const handleTranscript = useCallback(
     async (rawText, { fromTypedInput = false } = {}) => {
       const cleaned = rawText.trim();
       if (!cleaned) return;
 
-      setLastHeard(cleaned);
-      appendLog('user', cleaned);
-
       const norm = normalizeText(cleaned);
       const { hasWakeWord, commandText } = stripWakeWord(cleaned);
       const cmd = hasWakeWord ? commandText : norm;
+      const wasStandby = statusRef.current === 'standby';
+      const wasArmed = statusRef.current === 'armed';
 
-      // 1. STANDBY MODE: only respond to activation wake commands (unless typed manually)
-      if (statusRef.current === 'standby' && !fromTypedInput) {
-        if (!hasWakeWord) return;
-        if (/\b(?:activar|iniciar|despertar|prende|enciende|abrir)\b/.test(cmd)) {
-          if (/\binventario/.test(cmd)) {
-            updateStatus('active');
-            updateMode('inventory');
-            updateExpecting(null);
-            updateDraft(null);
-            if (locationRef.current !== '/productos') navigate('/productos');
-            refreshCatalogCache();
-            speak('Suprema inventario activado. Puedes decir actualizar inventario, consultar un producto o revisar alertas.');
-          } else {
-            updateStatus('active');
-            updateMode('pos');
-            updateExpecting(null);
-            updateDraft(null);
-            if (locationRef.current !== '/ventas') navigate('/ventas');
-            refreshCatalogCache();
-            speak('Suprema activada en punto de venta. Te escucho.');
-          }
-        }
+      // Ignore background chatter in standby if no wake word and not typed manually
+      if (wasStandby && !hasWakeWord && !fromTypedInput) {
         return;
       }
 
-      // If typed while off/standby, auto-activate gracefully
-      if (statusRef.current !== 'active' && fromTypedInput) {
+      setLastHeard(cleaned);
+      appendLog('user', cleaned);
+
+      // CASE 1: User ONLY spoke the wake word ("Suprema" / "Torito") -> ARM 5-second command window!
+      if (hasWakeWord && !cmd) {
+        if (statusRef.current === 'off' && fromTypedInput) {
+          startArmedCountdown(true);
+        } else {
+          startArmedCountdown(true);
+        }
+        setLastReply('Te escucho... Di tu comando (5s).');
+        appendLog('suprema', 'Suprema lista — esperando comando (5 segundos)...');
+        return;
+      }
+
+      // If we received a command while armed, play quick accept chime & clear 5s timer during execution
+      if (wasArmed || (wasStandby && hasWakeWord)) {
+        clearArmedTimer();
+        if (!voiceMutedRef.current) playAcceptChime();
+      }
+
+      // Track whether this command came from a one-shot wake (standby/armed) vs persistent 'active' session
+      const shouldRearmAfter = (wasStandby || wasArmed) && statusRef.current !== 'active';
+
+      // If typed while off, set active gracefully
+      if (statusRef.current === 'off' && fromTypedInput) {
         updateStatus('active');
       }
 
-      // 2. GLOBAL ALWAYS-AVAILABLE COMMANDS (even when waiting for a slot!)
-      if (hasWakeWord && /\b(?:desactivar|desactiva|dormir|descansar|pausar|silencio)\b/.test(cmd)) {
+      // Helper to decide post-command state:
+      // - If expecting a multi-step slot, stay actively listening (no 5s abort mid-wizard).
+      // - If started from standby/armed (one-shot wake), re-arm 5s follow-up window so user can chain another command OR auto-return to standby after 5s!
+      const finalizeCommand = (replyText, { keepActiveSession = false } = {}) => {
+        if (keepActiveSession) {
+          clearArmedTimer();
+          updateStatus('active');
+          speak(replyText);
+          return;
+        }
+        if (expectingRef.current) {
+          // Multi-step slot active (e.g. waiting for kilos, product, or confirmation): keep listening!
+          clearArmedTimer();
+          updateStatus('active');
+          speak(replyText);
+          return;
+        }
+        if (shouldRearmAfter) {
+          speak(replyText, { armAfterSpeak: true });
+        } else {
+          speak(replyText);
+        }
+      };
+
+      // 2. GLOBAL ALWAYS-AVAILABLE COMMANDS
+      if (/\b(?:desactivar|desactiva|dormir|descansar|pausar|silencio)\b/.test(cmd) && (hasWakeWord || wasArmed || fromTypedInput)) {
+        clearArmedTimer();
         updateExpecting(null);
         updateDraft(null);
         updateStatus('standby');
-        speak('Suprema en espera. Di Suprema activar cuando me necesites.');
+        if (!voiceMutedRef.current) playStandbyChime();
+        speak('Suprema en espera. Di Suprema o Torito cuando me necesites.');
         return;
       }
 
-      if (hasWakeWord && /\b(?:apagar|apaga)\b/.test(cmd)) {
+      if (/\b(?:apagar|apaga)\b/.test(cmd) && (hasWakeWord || wasArmed || fromTypedInput)) {
         updateExpecting(null);
         updateDraft(null);
         stopMicrophone();
@@ -321,10 +477,10 @@ export function VoiceAgentProvider({ children }) {
         return;
       }
 
-      if (/\b(?:cancelar|cancela|olvidalo|olvida)\b/.test(cmd) && (expectingRef.current || draftRef.current)) {
+      if (/\b(?:cancelar|cancela|olvidalo|olvida)\b/.test(cmd) && (expectingRef.current || draftRef.current || wasArmed)) {
         updateExpecting(null);
         updateDraft(null);
-        speak('Operación cancelada. Sigo escuchando.');
+        finalizeCommand('Operación cancelada.');
         return;
       }
 
@@ -335,17 +491,24 @@ export function VoiceAgentProvider({ children }) {
         updateDraft(null);
         if (locationRef.current !== '/productos') navigate('/productos');
         refreshCatalogCache();
-        speak('Modo inventario activado. Di Suprema actualizar inventario o menciona un producto.');
+        finalizeCommand(
+          'Modo inventario activado. Di actualizar inventario o menciona un producto.',
+          { keepActiveSession: true }
+        );
         return;
       }
 
-      if (/\b(?:activar|abrir|modo|ir\s+a)\s+(?:el\s+)?(?:punto\s+de\s+venta|ventas|caja|pos)\b/.test(cmd) || (hasWakeWord && /^activar$/.test(cmd))) {
+      if (
+        /\b(?:activar|abrir|modo|ir\s+a)\s+(?:el\s+)?(?:punto\s+de\s+venta|ventas|caja|pos)\b/.test(cmd) ||
+        /^activar(?:\s+ahora)?$/.test(cmd) ||
+        /^iniciar$/.test(cmd)
+      ) {
         updateMode('pos');
         updateExpecting(null);
         updateDraft(null);
         if (locationRef.current !== '/ventas') navigate('/ventas');
         refreshCatalogCache();
-        speak('Suprema activa en punto de venta. Puedes decir agregar producto y peso.');
+        finalizeCommand('Suprema activada en punto de venta. Te escucho.', { keepActiveSession: true });
         return;
       }
 
@@ -354,20 +517,19 @@ export function VoiceAgentProvider({ children }) {
         updateDraft(null);
         updateMode('pos');
         invBridgeRef.current?.clearFilter?.();
-        speak('Sesión de inventario cerrada. Sigo activa por si necesitas algo más o di Suprema desactivar.');
+        finalizeCommand('Sesión de inventario cerrada.');
         return;
       }
 
       if (/\b(?:ayuda|comandos|que\s+puedes\s+hacer)\b/.test(cmd)) {
         setPanelOpen(true);
-        speak(
-          'En punto de venta di: Suprema agregar producto y peso, Suprema pago con efectivo o tarjeta, Suprema total y Suprema cobrar. En inventario di: Suprema activar inventario, actualizar inventario, producto, kilos y precio.'
+        finalizeCommand(
+          'Di Suprema o Torito seguido de tu comando. Por ejemplo: agregar arrachera dos kilos y medio, pago con 500, total, cobrar, o activar inventario.'
         );
         return;
       }
 
-      // 3. MULTI-STEP SLOT HANDLERS (WHEN SUPREMA IS WAITING FOR SPECIFIC DATA!)
-      // Notice: Here we DO NOT require the wake word so the user can answer naturally and Suprema NEVER stops listening!
+      // 3. MULTI-STEP SLOT HANDLERS (NO WAKE WORD NEEDED WHILE WAITING FOR DATA!)
 
       // 3A. Waiting for POS product name
       if (expectingRef.current === 'pos_product' && !hasWakeWord) {
@@ -375,7 +537,7 @@ export function VoiceAgentProvider({ children }) {
         const { value: qty, cleanedText } = parseQuantityAndWeight(cmd);
         const match = findBestMatch(cleanedText || cmd, products);
         if (!match) {
-          speak('No encontré ese producto. Repite el nombre del producto o di cancelar.');
+          speak('No encontré ese producto. Repite el nombre o di cancelar.');
           return;
         }
         if (qty && qty > 0) {
@@ -383,11 +545,11 @@ export function VoiceAgentProvider({ children }) {
           updateExpecting(null);
           updateDraft(null);
           if (result?.ok) {
-            speak(
+            finalizeCommand(
               `Agregado ${qty} ${speakableUnit(qty, match.item.unit)} de ${match.item.name}. Total: ${speakableMoney(result.newTotal)}.`
             );
           } else {
-            speak(result?.error || 'No se pudo agregar el producto.');
+            finalizeCommand(result?.error || 'No se pudo agregar el producto.');
           }
         } else {
           updateDraft({ type: 'pos_add', product: match.item });
@@ -397,12 +559,14 @@ export function VoiceAgentProvider({ children }) {
         return;
       }
 
-      // 3B. Waiting for POS quantity/weight for already-chosen product
+      // 3B. Waiting for POS quantity/weight
       if (expectingRef.current === 'pos_qty' && !hasWakeWord) {
         const draft = draftRef.current;
         const { value: qty } = parseQuantityAndWeight(cmd);
         if (!qty || qty <= 0) {
-          speak(`No entendí la cantidad. Dime los kilos o piezas de ${draft?.product?.name}, por ejemplo dos kilos y medio, o di cancelar.`);
+          speak(
+            `No entendí la cantidad. Dime los kilos o piezas de ${draft?.product?.name}, por ejemplo dos kilos y medio, o di cancelar.`
+          );
           return;
         }
         if (locationRef.current !== '/ventas') navigate('/ventas');
@@ -410,11 +574,11 @@ export function VoiceAgentProvider({ children }) {
         updateExpecting(null);
         updateDraft(null);
         if (result?.ok) {
-          speak(
-            `Listo, agregué ${qty} ${speakableUnit(qty, draft.product.unit)} de ${draft.product.name}. El total es ${speakableMoney(result.newTotal)}.`
+          finalizeCommand(
+            `Agregué ${qty} ${speakableUnit(qty, draft.product.unit)} de ${draft.product.name}. El total es ${speakableMoney(result.newTotal)}.`
           );
         } else {
-          speak(result?.error || 'No pude agregar el producto al carrito.');
+          finalizeCommand(result?.error || 'No pude agregar el producto al carrito.');
         }
         return;
       }
@@ -425,7 +589,7 @@ export function VoiceAgentProvider({ children }) {
           const snap = posBridgeRef.current?.getSnapshot?.();
           posBridgeRef.current?.setPaymentByVoice?.('Efectivo', snap?.total || '');
           updateExpecting(null);
-          speak(`Pago en efectivo exacto de ${speakableMoney(snap?.total || 0)}. Di Suprema cobrar para finalizar.`);
+          finalizeCommand(`Pago en efectivo exacto de ${speakableMoney(snap?.total || 0)}. Di cobrar para finalizar.`);
           return;
         }
         const amt = parseMoneyAmount(cmd);
@@ -437,9 +601,13 @@ export function VoiceAgentProvider({ children }) {
         updateExpecting(null);
         if (res) {
           if (amt < res.total) {
-            speak(`Anoté ${speakableMoney(amt)}, pero el total es ${speakableMoney(res.total)}. Faltan ${speakableMoney(res.total - amt)}.`);
+            finalizeCommand(
+              `Anoté ${speakableMoney(amt)}, pero el total es ${speakableMoney(res.total)}. Faltan ${speakableMoney(res.total - amt)}.`
+            );
           } else {
-            speak(`Pago en efectivo con ${speakableMoney(amt)}. El cambio es de ${speakableMoney(res.change)}. Di Suprema cobrar para terminar.`);
+            finalizeCommand(
+              `Pago en efectivo con ${speakableMoney(amt)}. El cambio es de ${speakableMoney(res.change)}. Di cobrar para terminar.`
+            );
           }
         }
         return;
@@ -451,16 +619,19 @@ export function VoiceAgentProvider({ children }) {
           updateExpecting(null);
           const res = await posBridgeRef.current?.checkoutByVoice?.();
           if (res?.ok) {
-            const changeTxt = res.sale.change_amount > 0 ? ` Cambio a entregar: ${speakableMoney(res.sale.change_amount)}.` : '';
-            speak(`Venta ${res.sale.folio} cobrada por ${speakableMoney(res.sale.total)}.${changeTxt} Inventario actualizado.`);
+            const changeTxt =
+              res.sale.change_amount > 0 ? ` Cambio a entregar: ${speakableMoney(res.sale.change_amount)}.` : '';
+            finalizeCommand(
+              `Venta ${res.sale.folio} cobrada por ${speakableMoney(res.sale.total)}.${changeTxt} Inventario actualizado.`
+            );
           } else {
-            speak(res?.error || 'No se pudo completar el cobro.');
+            finalizeCommand(res?.error || 'No se pudo completar el cobro.');
           }
           return;
         }
         if (/\b(?:no|cancelar|espera|detener)\b/.test(cmd)) {
           updateExpecting(null);
-          speak('Cobro cancelado. Puedes seguir editando el ticket.');
+          finalizeCommand('Cobro cancelado. Puedes seguir editando el ticket.');
           return;
         }
         speak('Di sí para confirmar el cobro o cancelar para volver al ticket.');
@@ -478,7 +649,6 @@ export function VoiceAgentProvider({ children }) {
         const prod = match.item;
         invBridgeRef.current?.highlightProduct?.(prod.id);
 
-        // Check if user already spoke quantity or price in the same sentence!
         const draft = {
           type: 'inv_update',
           product: prod,
@@ -486,13 +656,16 @@ export function VoiceAgentProvider({ children }) {
           quantity: null,
           sale_price: null,
           cost_price: null,
+          wholesale_price: null,
+          wholesale_cost: null,
         };
 
-        const priceMatch = cmd.match(/\bprecio(?:\s+de)?(?:\s+(venta|costo))?\s+([a-z0-9.\s]+)$/);
+        const priceMatch = cmd.match(/\bprecio(?:\s+de)?(?:\s+(venta|costo|mayoreo))?\s+([a-z0-9.\s]+)$/);
         if (priceMatch) {
           const pVal = parseMoneyAmount(priceMatch[2]);
           if (pVal !== null) {
             if (priceMatch[1] === 'costo') draft.cost_price = pVal;
+            else if (priceMatch[1] === 'mayoreo') draft.wholesale_price = pVal;
             else draft.sale_price = pVal;
           }
         }
@@ -511,10 +684,11 @@ export function VoiceAgentProvider({ children }) {
 
         if (draft.quantity !== null || draft.sale_price !== null) {
           const summary = [];
-          if (draft.quantity !== null) summary.push(`${draft.movement_type} de ${draft.quantity} ${speakableUnit(draft.quantity, prod.unit)}`);
+          if (draft.quantity !== null)
+            summary.push(`${draft.movement_type} de ${draft.quantity} ${speakableUnit(draft.quantity, prod.unit)}`);
           if (draft.sale_price !== null) summary.push(`precio ${speakableMoney(draft.sale_price)}`);
           speak(
-            `${prod.name} seleccionado con ${summary.join(' y ')}. ¿Deseas agregar o cambiar precio o kilos, o di guardar para aplicar?`
+            `${prod.name} seleccionado con ${summary.join(' y ')}. ¿Deseas cambiar precio o kilos, o di guardar para aplicar?`
           );
         } else {
           speak(
@@ -524,17 +698,15 @@ export function VoiceAgentProvider({ children }) {
         return;
       }
 
-      // 3F. Waiting for Inventory Details (kilos/cantidad, tipo movimiento, precio, guardar)
+      // 3F. Waiting for Inventory Details
       if (expectingRef.current === 'inv_details') {
         const draft = draftRef.current;
 
-        // Allow saving immediately
         if (/\b(?:guardar|guarda|aplicar|aplica|confirmar|confirma|listo|terminar\s+producto)\b/.test(cmd)) {
           await commitInventoryDraft();
           return;
         }
 
-        // Allow switching to another product explicitly ("Suprema producto ...")
         if (/\bproducto\b/.test(cmd)) {
           const match = findBestMatch(cmd, getProductsList());
           if (match) {
@@ -547,6 +719,8 @@ export function VoiceAgentProvider({ children }) {
               quantity: null,
               sale_price: null,
               cost_price: null,
+              wholesale_price: null,
+              wholesale_cost: null,
             });
             speak(
               `Cambiado a ${prod.name}. Stock actual ${prod.stock} ${speakableUnit(prod.stock, prod.unit)}, precio ${speakableMoney(prod.sale_price)}. Dime la cantidad o el precio.`
@@ -558,9 +732,11 @@ export function VoiceAgentProvider({ children }) {
         const nextDraft = { ...draft };
         const updatesSpoken = [];
 
-        // Check price update ("precio 310", "precio venta 310", "precio costo 200")
         const hasPriceWord = /\b(?:precio|costo|cuesta|vale|pesos)\b/.test(cmd);
-        const hasQtyWord = /\b(?:kilo|kilos|kilogramo|gramo|gramos|pieza|piezas|paquete|bolsa|bolsas|cantidad|stock|entrada|salida|merma|fijar|ajuste|sumar|restar|medio|cuarto)\b/.test(cmd);
+        const hasQtyWord =
+          /\b(?:kilo|kilos|kilogramo|gramo|gramos|pieza|piezas|paquete|bolsa|bolsas|cantidad|stock|entrada|salida|merma|fijar|ajuste|sumar|restar|medio|cuarto)\b/.test(
+            cmd
+          );
 
         if (hasPriceWord) {
           const priceSegment = cmd.slice(cmd.search(/\b(?:precio|cuesta|vale|costo)\b/));
@@ -582,9 +758,8 @@ export function VoiceAgentProvider({ children }) {
           }
         }
 
-        // Check movement type & quantity
         if (hasQtyWord || !hasPriceWord) {
-          const qtySegment = hasPriceWord ? cmd.slice(0, cmd.search(/\b(?:precio|cuesta|vale)\b/)) : cmd;
+          const qtySegment = hasPriceWord ? cmd.slice(0, cmd.search(/\b(?:precio|cuesta|vale|costo)\b/)) : cmd;
           if (/\b(?:merma|desperdicio)\b/.test(qtySegment)) nextDraft.movement_type = 'merma';
           else if (/\b(?:salida|restar|quitar)\b/.test(qtySegment)) nextDraft.movement_type = 'salida';
           else if (/\b(?:fijar|exacto|ajuste|quedan|dejar\s+en)\b/.test(qtySegment)) nextDraft.movement_type = 'ajuste';
@@ -610,13 +785,13 @@ export function VoiceAgentProvider({ children }) {
           speak(`Anotado ${updatesSpoken.join(' y ')} para ${draft.product.name}. ¿Algo más o di guardar?`);
         } else {
           speak(
-            `Sigo esperando datos de ${draft.product.name}. Puedes decir por ejemplo: 20 kilos, merma 2 kilos, precio 310, o di guardar.`
+            `Sigo esperando datos de ${draft.product.name}. Puedes decir 20 kilos, precio 310, precio mayoreo 260, o di guardar.`
           );
         }
         return;
       }
 
-      // 4. STANDARD ACTIVE COMMANDS (Require wake word OR recognized active command in current mode)
+      // 4. STANDARD COMMANDS (Work from 'active', 'armed', OR directly with wake word from 'standby'!)
 
       // --- INVENTORY COMMANDS ---
       if (/\b(?:actualizar\s+inventario|modificar\s+inventario|capturar\s+inventario)\b/.test(cmd)) {
@@ -625,7 +800,9 @@ export function VoiceAgentProvider({ children }) {
         await refreshCatalogCache();
         updateDraft(null);
         updateExpecting('inv_product');
-        speak('Listo para actualizar inventario. ¿Qué producto deseas actualizar?');
+        finalizeCommand('Listo para actualizar inventario. ¿Qué producto deseas actualizar?', {
+          keepActiveSession: true,
+        });
         return;
       }
 
@@ -636,13 +813,16 @@ export function VoiceAgentProvider({ children }) {
             navigate('/ofertas');
           }
           if (!activeOffers.length) {
-            speak('Actualmente no hay ofertas vigentes.');
+            finalizeCommand('Actualmente no hay ofertas vigentes.');
           } else {
-            const list = activeOffers.slice(0, 4).map((o) => o.name).join(', ');
-            speak(`Hay ${activeOffers.length} ofertas vigentes: ${list}.`);
+            const list = activeOffers
+              .slice(0, 4)
+              .map((o) => o.name)
+              .join(', ');
+            finalizeCommand(`Hay ${activeOffers.length} ofertas vigentes: ${list}.`);
           }
         } catch {
-          speak('No pude consultar las ofertas en este momento.');
+          finalizeCommand('No pude consultar las ofertas en este momento.');
         }
         return;
       }
@@ -654,16 +834,16 @@ export function VoiceAgentProvider({ children }) {
             invBridgeRef.current?.showLowStockOnly?.();
           }
           if (!alerts.length) {
-            speak('Excelente, no hay productos con falta de stock.');
+            finalizeCommand('Excelente, no hay productos con falta de stock.');
           } else {
             const top = alerts
               .slice(0, 5)
               .map((a) => `${a.name} con ${a.stock} ${speakableUnit(a.stock, a.unit)}`)
               .join(', ');
-            speak(`Hay ${alerts.length} productos con stock bajo: ${top}.`);
+            finalizeCommand(`Hay ${alerts.length} productos con stock bajo: ${top}.`);
           }
         } catch {
-          speak('No pude consultar las alertas en este momento.');
+          finalizeCommand('No pude consultar las alertas en este momento.');
         }
         return;
       }
@@ -671,17 +851,16 @@ export function VoiceAgentProvider({ children }) {
       if (/\b(?:consultar|cuanto\s+hay|cuanto\s+queda|stock\s+de|existencia)\b/.test(cmd)) {
         const match = findBestMatch(cmd, getProductsList());
         if (!match) {
-          speak('No encontré ese producto para consultar stock.');
+          finalizeCommand('No encontré ese producto para consultar stock.');
         } else {
           const p = match.item;
-          speak(
+          finalizeCommand(
             `${p.name} tiene ${p.stock} ${speakableUnit(p.stock, p.unit)} en inventario y su precio es ${speakableMoney(p.sale_price)}.`
           );
         }
         return;
       }
 
-      // Direct "Suprema producto [Tal] [opcional kilos/precio]" while in Inventory mode or screen
       if (
         (modeRef.current === 'inventory' || locationRef.current === '/productos') &&
         /\b(?:producto|actualizar)\b/.test(cmd)
@@ -703,6 +882,8 @@ export function VoiceAgentProvider({ children }) {
           quantity: null,
           sale_price: null,
           cost_price: null,
+          wholesale_price: null,
+          wholesale_cost: null,
         };
         const priceIdx = cmd.search(/\bprecio\b/);
         if (priceIdx >= 0) {
@@ -715,19 +896,18 @@ export function VoiceAgentProvider({ children }) {
 
         updateDraft(draft);
         updateExpecting('inv_details');
-        speak(
-          `${prod.name} seleccionado. Stock actual ${prod.stock} ${speakableUnit(prod.stock, prod.unit)}, precio ${speakableMoney(prod.sale_price)}. Dime los kilos o cantidad, el nuevo precio, o di guardar.`
+        finalizeCommand(
+          `${prod.name} seleccionado. Stock actual ${prod.stock} ${speakableUnit(prod.stock, prod.unit)}, precio ${speakableMoney(prod.sale_price)}. Dime los kilos o cantidad, el nuevo precio, o di guardar.`,
+          { keepActiveSession: true }
         );
         return;
       }
 
       // --- POS COMMANDS ---
-      // 1. Agregar producto (e.g. "Suprema/Torito agregar arrachera peso 2.5 kilos")
       if (/\b(?:agregar|agrega|anadir|anade|poner|pon|meter|mete)\b/.test(cmd)) {
         updateMode('pos');
         if (locationRef.current !== '/ventas') {
           navigate('/ventas');
-          // Wait briefly for POS bridge to mount
           await new Promise((r) => setTimeout(r, 350));
         }
         const products = getProductsList();
@@ -743,14 +923,13 @@ export function VoiceAgentProvider({ children }) {
         if (qty && qty > 0) {
           const res = posBridgeRef.current?.addItemByVoice?.(match.item, qty);
           if (res?.ok) {
-            speak(
+            finalizeCommand(
               `Agregado ${qty} ${speakableUnit(qty, match.item.unit)} de ${match.item.name}. Total: ${speakableMoney(res.newTotal)}.`
             );
           } else {
-            speak(res?.error || 'No se pudo agregar al carrito.');
+            finalizeCommand(res?.error || 'No se pudo agregar al carrito.');
           }
         } else {
-          // Wait continuously for weight / quantity!
           updateDraft({ type: 'pos_add', product: match.item });
           updateExpecting('pos_qty');
           speak(`¿Cuántos ${speakableUnit(2, match.item.unit)} de ${match.item.name} deseas agregar?`);
@@ -758,70 +937,66 @@ export function VoiceAgentProvider({ children }) {
         return;
       }
 
-      // 2. Quitar / eliminar producto del carrito
       if (/\b(?:quitar|quita|eliminar|elimina|sacar|saca|borrar|borra)\b/.test(cmd)) {
         if (/\b(?:todo|carrito|ticket)\b/.test(cmd)) {
           posBridgeRef.current?.clearCartByVoice?.();
-          speak('Carrito vaciado.');
+          finalizeCommand('Carrito vaciado.');
           return;
         }
         const snap = posBridgeRef.current?.getSnapshot?.();
         const cartProducts = (snap?.cart || []).map((c) => c.product);
         const match = findBestMatch(cmd, cartProducts);
         if (!match) {
-          speak('No encontré ese producto dentro del carrito.');
+          finalizeCommand('No encontré ese producto dentro del carrito.');
         } else {
           const res = posBridgeRef.current?.removeItemByVoice?.(match.item.id);
-          speak(`Quité ${match.item.name} del ticket. Nuevo total: ${speakableMoney(res?.newTotal || 0)}.`);
+          finalizeCommand(`Quité ${match.item.name} del ticket. Nuevo total: ${speakableMoney(res?.newTotal || 0)}.`);
         }
         return;
       }
 
       if (/\b(?:vaciar|limpiar)\s+(?:el\s+)?(?:carrito|ticket)\b/.test(cmd)) {
         posBridgeRef.current?.clearCartByVoice?.();
-        speak('Carrito vaciado.');
+        finalizeCommand('Carrito vaciado.');
         return;
       }
 
-      // 3. Cliente opcional ("Suprema cliente El Mesón" / "Suprema cliente público general")
       if (/\bcliente\b/.test(cmd)) {
         if (/\b(?:publico|general|mostrador|ninguno)\b/.test(cmd)) {
           posBridgeRef.current?.setCustomerByVoice?.(null);
-          speak('Cliente cambiado a Público General.');
+          finalizeCommand('Cliente cambiado a Público General.');
           return;
         }
         const match = findBestMatch(cmd, getCustomersList());
         if (!match) {
-          speak('No encontré ese cliente en el catálogo.');
+          finalizeCommand('No encontré ese cliente en el catálogo.');
         } else {
           posBridgeRef.current?.setCustomerByVoice?.(match.item.id);
-          speak(`Cliente seleccionado: ${match.item.name}.`);
+          finalizeCommand(`Cliente seleccionado: ${match.item.name}.`);
         }
         return;
       }
 
-      // 4. Descuento ("Suprema descuento 20 pesos")
       if (/\bdescuento\b/.test(cmd)) {
         const disc = parseMoneyAmount(cmd);
         if (disc === null) {
-          speak('Dime el monto del descuento en pesos.');
+          finalizeCommand('Dime el monto del descuento en pesos.');
         } else {
           const res = posBridgeRef.current?.setDiscountByVoice?.(disc);
-          speak(`Descuento de ${speakableMoney(disc)} aplicado. Nuevo total: ${speakableMoney(res?.newTotal || 0)}.`);
+          finalizeCommand(`Descuento de ${speakableMoney(disc)} aplicado. Nuevo total: ${speakableMoney(res?.newTotal || 0)}.`);
         }
         return;
       }
 
-      // 5. Pago con (Efectivo / Tarjeta / Transferencia / $monto)
       if (/\b(?:pago|paga|pagar)\s+con\b/.test(cmd) || /\b(?:tarjeta|transferencia|efectivo)\b/.test(cmd)) {
         if (/\btarjeta\b/.test(cmd)) {
           const res = posBridgeRef.current?.setPaymentByVoice?.('Tarjeta', '');
-          speak(`Método de pago en tarjeta. Total a cobrar: ${speakableMoney(res?.total || 0)}.`);
+          finalizeCommand(`Método de pago en tarjeta. Total a cobrar: ${speakableMoney(res?.total || 0)}.`);
           return;
         }
         if (/\btransferencia\b/.test(cmd)) {
           const res = posBridgeRef.current?.setPaymentByVoice?.('Transferencia', '');
-          speak(`Método de pago por transferencia. Total a cobrar: ${speakableMoney(res?.total || 0)}.`);
+          finalizeCommand(`Método de pago por transferencia. Total a cobrar: ${speakableMoney(res?.total || 0)}.`);
           return;
         }
         const amt = parseMoneyAmount(cmd);
@@ -829,30 +1004,30 @@ export function VoiceAgentProvider({ children }) {
           const res = posBridgeRef.current?.setPaymentByVoice?.('Efectivo', amt);
           if (res) {
             if (amt < res.total) {
-              speak(`Pago en efectivo con ${speakableMoney(amt)}. Faltan ${speakableMoney(res.total - amt)} para cubrir el total.`);
+              finalizeCommand(
+                `Pago en efectivo con ${speakableMoney(amt)}. Faltan ${speakableMoney(res.total - amt)} para cubrir el total.`
+              );
             } else {
-              speak(`Pago en efectivo con ${speakableMoney(amt)}. El cambio es de ${speakableMoney(res.change)}.`);
+              finalizeCommand(`Pago en efectivo con ${speakableMoney(amt)}. El cambio es de ${speakableMoney(res.change)}.`);
             }
           }
           return;
         }
-        // Only said "pago con efectivo" without amount -> ask and wait!
         posBridgeRef.current?.setPaymentByVoice?.('Efectivo', '');
         updateExpecting('pos_payment_amount');
         speak('Pago en efectivo seleccionado. ¿Con cuánto paga el cliente? O di exacto.');
         return;
       }
 
-      // 6. Leer carrito / Total ("Suprema total" / "Suprema leer carrito")
       if (/\b(?:leer\s+carrito|que\s+lleva|resumen)\b/.test(cmd)) {
         const snap = posBridgeRef.current?.getSnapshot?.();
         if (!snap?.cart?.length) {
-          speak('El carrito está vacío.');
+          finalizeCommand('El carrito está vacío.');
         } else {
           const list = snap.cart
             .map((c) => `${c.quantity} ${speakableUnit(c.quantity, c.product.unit)} de ${c.product.name}`)
             .join(', ');
-          speak(`El ticket lleva: ${list}. Total: ${speakableMoney(snap.total)}.`);
+          finalizeCommand(`El ticket lleva: ${list}. Total: ${speakableMoney(snap.total)}.`);
         }
         return;
       }
@@ -860,29 +1035,28 @@ export function VoiceAgentProvider({ children }) {
       if (/\b(?:total|cuanto\s+es|cuenta)\b/.test(cmd)) {
         const snap = posBridgeRef.current?.getSnapshot?.();
         if (!snap?.cart?.length) {
-          speak('El carrito está vacío, el total es cero pesos.');
+          finalizeCommand('El carrito está vacío, el total es cero pesos.');
         } else {
-          speak(
+          finalizeCommand(
             `El total es de ${speakableMoney(snap.total)} con ${snap.cart.length} ${snap.cart.length === 1 ? 'producto' : 'productos'}.`
           );
         }
         return;
       }
 
-      // 7. Cobrar ("Suprema cobrar" / "Suprema cobrar ahora")
       if (/\b(?:cobrar|cobra|finalizar\s+venta|terminar\s+venta)\b/.test(cmd)) {
         const snap = posBridgeRef.current?.getSnapshot?.();
         if (!snap?.cart?.length) {
-          speak('No hay productos en el carrito para cobrar.');
+          finalizeCommand('No hay productos en el carrito para cobrar.');
           return;
         }
         if (/\b(?:ahora|directo|ya|sin\s+confirmar)\b/.test(cmd)) {
           const res = await posBridgeRef.current?.checkoutByVoice?.();
           if (res?.ok) {
             const changeTxt = res.sale.change_amount > 0 ? ` Cambio: ${speakableMoney(res.sale.change_amount)}.` : '';
-            speak(`Venta ${res.sale.folio} cobrada por ${speakableMoney(res.sale.total)}.${changeTxt}`);
+            finalizeCommand(`Venta ${res.sale.folio} cobrada por ${speakableMoney(res.sale.total)}.${changeTxt}`);
           } else {
-            speak(res?.error || 'Error al cobrar la venta.');
+            finalizeCommand(res?.error || 'Error al cobrar la venta.');
           }
         } else {
           updateExpecting('pos_confirm_checkout');
@@ -893,17 +1067,19 @@ export function VoiceAgentProvider({ children }) {
         return;
       }
 
-      // Only respond "no entendí" if user explicitly invoked wake word or typed the command
-      if (hasWakeWord || fromTypedInput) {
-        speak('No reconocí ese comando. Puedes decir Suprema ayuda para ver los comandos disponibles.');
+      if (hasWakeWord || wasArmed || fromTypedInput) {
+        finalizeCommand('No reconocí ese comando. Di Suprema ayuda para ver la lista.');
       }
     },
     [
       appendLog,
+      clearArmedTimer,
       commitInventoryDraft,
       navigate,
       refreshCatalogCache,
       speak,
+      startArmedCountdown,
+      stopMicrophone,
       updateDraft,
       updateExpecting,
       updateMode,
@@ -911,33 +1087,35 @@ export function VoiceAgentProvider({ children }) {
     ]
   );
 
-  // --- SpeechRecognition Engine with Continuous Auto-Restart ---
-  const stopMicrophone = useCallback(() => {
-    clearTimeout(restartTimerRef.current);
-    updateStatus('off');
-    updateExpecting(null);
-    updateDraft(null);
-    setInterimTranscript('');
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.onend = null;
-        recognitionRef.current.stop();
-      } catch {
-        // ignore
-      }
-      recognitionRef.current = null;
+  // --- Utterance Buffer Flush (waits pauseDelayMs between spoken command chunks) ---
+  const flushUtteranceBuffer = useCallback(() => {
+    clearTimeout(flushTimerRef.current);
+    flushTimerRef.current = null;
+    const fullPhrase = utteranceBufferRef.current.trim();
+    utteranceBufferRef.current = '';
+    setBufferedTranscript('');
+    if (fullPhrase) {
+      handleTranscript(fullPhrase, { fromTypedInput: false });
     }
-  }, [updateDraft, updateExpecting, updateStatus]);
+  }, [handleTranscript]);
 
+  // --- SpeechRecognition Engine with Utterance Buffer & Auto-Restart ---
   const startMicrophone = useCallback(
-    (initialStatus = 'active', initialMode = null) => {
+    (initialStatus = 'standby', initialMode = null) => {
       if (!SpeechRecognitionAPI) {
-        setMicError('Tu navegador no soporta reconocimiento de voz (usa Chrome o Edge). Puedes usar el cuadro de comandos de texto.');
+        setMicError(
+          'Tu navegador no soporta reconocimiento de voz (usa Chrome o Edge). Puedes usar el cuadro de comandos de texto.'
+        );
         setPanelOpen(true);
         return;
       }
 
       setMicError('');
+      clearArmedTimer();
+      clearTimeout(flushTimerRef.current);
+      utteranceBufferRef.current = '';
+      setBufferedTranscript('');
+
       const targetMode = initialMode || (locationRef.current === '/productos' ? 'inventory' : 'pos');
       updateMode(targetMode);
       updateStatus(initialStatus);
@@ -960,7 +1138,7 @@ export function VoiceAgentProvider({ children }) {
         rec.maxAlternatives = 1;
 
         rec.onresult = (event) => {
-          // Ignore mic input while Suprema itself is speaking (prevents echo loop)
+          // Anti-echo guard while Suprema is speaking
           if (isSpeakingRef.current || Date.now() < suppressUntilRef.current) return;
 
           let interim = '';
@@ -973,10 +1151,41 @@ export function VoiceAgentProvider({ children }) {
               interim += chunk;
             }
           }
-          setInterimTranscript(interim.trim());
+
+          const cleanInterim = interim.trim();
+          setInterimTranscript(cleanInterim);
+
+          // If user is currently speaking mid-phrase, push back the flush timer AND refresh 5s armed timer
+          if (cleanInterim) {
+            if (flushTimerRef.current) {
+              clearTimeout(flushTimerRef.current);
+              flushTimerRef.current = setTimeout(flushUtteranceBuffer, pauseDelayRef.current);
+            }
+            if (statusRef.current === 'armed') {
+              armedDeadlineRef.current = Date.now() + ARMED_TIMEOUT_MS;
+              setArmedRemainingMs(ARMED_TIMEOUT_MS);
+            }
+          }
+
           if (finalStr.trim()) {
+            const combined = `${utteranceBufferRef.current} ${finalStr.trim()}`.trim();
+            const wakeCheck = stripWakeWord(combined);
+
+            // In standby, ignore non-wake noise immediately without buffering
+            if (statusRef.current === 'standby' && !wakeCheck.hasWakeWord) {
+              setInterimTranscript('');
+              return;
+            }
+
+            // If wake word alone arrived while in standby/active, buffer briefly (pauseDelayMs)
+            // so if user continues speaking right away it stitches into one command;
+            // if they stop after "Suprema", flushUtteranceBuffer arms the 5s window!
+            utteranceBufferRef.current = combined;
+            setBufferedTranscript(combined);
             setInterimTranscript('');
-            handleTranscript(finalStr.trim(), { fromTypedInput: false });
+
+            clearTimeout(flushTimerRef.current);
+            flushTimerRef.current = setTimeout(flushUtteranceBuffer, pauseDelayRef.current);
           }
         };
 
@@ -990,12 +1199,11 @@ export function VoiceAgentProvider({ children }) {
         };
 
         rec.onend = () => {
-          // Automatically keep listening seamlessly while active or standby!
           if (statusRef.current !== 'off') {
             clearTimeout(restartTimerRef.current);
             restartTimerRef.current = setTimeout(() => {
               if (statusRef.current !== 'off') startLoop();
-            }, 220);
+            }, 200);
           }
         };
 
@@ -1003,7 +1211,7 @@ export function VoiceAgentProvider({ children }) {
         try {
           rec.start();
         } catch {
-          // ignore already-started race
+          // ignore
         }
       };
 
@@ -1014,14 +1222,29 @@ export function VoiceAgentProvider({ children }) {
             ? 'Suprema activada en inventario. Te escucho.'
             : 'Suprema activada. Te escucho.'
         );
+      } else if (initialStatus === 'armed') {
+        startArmedCountdown(true);
+      } else if (initialStatus === 'standby') {
+        setLastReply('Modo espera activo. Di "Suprema" o "Torito" seguido de tu comando.');
       }
     },
-    [SpeechRecognitionAPI, handleTranscript, speak, stopMicrophone, updateMode, updateStatus]
+    [
+      SpeechRecognitionAPI,
+      clearArmedTimer,
+      flushUtteranceBuffer,
+      speak,
+      startArmedCountdown,
+      stopMicrophone,
+      updateMode,
+      updateStatus,
+    ]
   );
 
   useEffect(() => {
     return () => {
       clearTimeout(restartTimerRef.current);
+      clearTimeout(flushTimerRef.current);
+      clearInterval(armedIntervalRef.current);
       if (recognitionRef.current) {
         try {
           recognitionRef.current.onend = null;
@@ -1052,6 +1275,7 @@ export function VoiceAgentProvider({ children }) {
         expectingSlot,
         pendingDraft,
         interimTranscript,
+        bufferedTranscript,
         lastHeard,
         lastReply,
         isSpeaking,
@@ -1060,6 +1284,10 @@ export function VoiceAgentProvider({ children }) {
         setPanelOpen,
         voiceMuted,
         toggleMute,
+        pauseDelayMs,
+        setPauseDelayMs,
+        armedRemainingMs,
+        armedTimeoutMs: ARMED_TIMEOUT_MS,
         commandLog,
         startMicrophone,
         stopMicrophone,

@@ -12,6 +12,7 @@ import {
   MessageSquare,
   Radio,
   PauseCircle,
+  Timer,
 } from 'lucide-react';
 import { useVoiceAgent } from '../context/VoiceAgentContext';
 import { formatCurrency, formatNumber } from '../utils/format';
@@ -22,11 +23,12 @@ const EXPECTING_LABELS = {
   pos_payment_amount: 'Esperando monto recibido (ej. "500 pesos" o "exacto")...',
   pos_confirm_checkout: 'Esperando confirmación de cobro ("Sí" o "Cancelar")...',
   inv_product: 'Esperando producto a actualizar en inventario...',
-  inv_details: 'Esperando kilos/cantidad, precio o "Guardar"...',
+  inv_details: 'Esperando kilos/cantidad, precio, precio mayoreo o "Guardar"...',
 };
 
 const POS_GUIDE = [
-  { cmd: 'Suprema activar', desc: 'Activa el asistente en Punto de Venta' },
+  { cmd: 'Suprema / Torito', desc: 'Activa ventana de 5s esperando tu comando (si no hablas, vuelve a espera)' },
+  { cmd: 'Suprema activar', desc: 'Activa sesión continua en Punto de Venta' },
   { cmd: 'Suprema / Torito agregar [producto] [peso]', desc: 'Ej: "Torito agregar arrachera dos kilos y medio" o "750 gramos"' },
   { cmd: 'Suprema agregar [producto]', desc: 'Espera tu respuesta con el peso/cantidad sin cortarse' },
   { cmd: 'Suprema quitar [producto] / vaciar carrito', desc: 'Elimina un artículo o limpia todo el ticket' },
@@ -35,7 +37,8 @@ const POS_GUIDE = [
   { cmd: 'Suprema pago con [efectivo / tarjeta / 500]', desc: 'Define método de pago o monto y calcula cambio' },
   { cmd: 'Suprema total / leer carrito', desc: 'Lee en voz alta el total o el detalle de artículos' },
   { cmd: 'Suprema cobrar', desc: 'Pide confirmación ("Sí") y completa la venta' },
-  { cmd: 'Suprema desactivar', desc: 'Pasa a modo espera (reactivable con "Suprema activar")' },
+  { cmd: 'Suprema ofertas', desc: 'Lee las ofertas vigentes en la carnicería' },
+  { cmd: 'Suprema desactivar', desc: 'Pasa a modo espera (reactivable con "Suprema" o "Torito")' },
 ];
 
 const INV_GUIDE = [
@@ -44,6 +47,7 @@ const INV_GUIDE = [
   { cmd: 'Suprema producto [nombre]', desc: 'Selecciona un producto y lee su stock y precio' },
   { cmd: '[N] kilos / merma [N] kilos / fijar stock [N]', desc: 'Registra entrada, salida, merma o stock exacto' },
   { cmd: 'Precio [monto] / precio costo [monto]', desc: 'Actualiza precio de venta o costo del producto' },
+  { cmd: 'Precio mayoreo [monto] / costo mayoreo [monto]', desc: 'Actualiza el precio o costo de mayoreo' },
   { cmd: 'Guardar / Aplicar', desc: 'Guarda cambios en PostgreSQL y espera el siguiente producto' },
   { cmd: 'Suprema consultar [producto]', desc: 'Lee stock disponible y precio actual' },
   { cmd: 'Suprema alertas', desc: 'Lee los productos con falta de stock y filtra la tabla' },
@@ -58,7 +62,7 @@ export default function SupremaVoiceDock() {
     expectingSlot,
     pendingDraft,
     interimTranscript,
-    lastHeard,
+    bufferedTranscript,
     lastReply,
     isSpeaking,
     micError,
@@ -66,6 +70,10 @@ export default function SupremaVoiceDock() {
     setPanelOpen,
     voiceMuted,
     toggleMute,
+    pauseDelayMs,
+    setPauseDelayMs,
+    armedRemainingMs,
+    armedTimeoutMs,
     commandLog,
     startMicrophone,
     stopMicrophone,
@@ -85,13 +93,42 @@ export default function SupremaVoiceDock() {
   };
 
   const expectingLabel = expectingSlot ? EXPECTING_LABELS[expectingSlot] : null;
+  const armedPct =
+    voiceStatus === 'armed' && armedTimeoutMs > 0
+      ? Math.max(0, Math.min(100, (armedRemainingMs / armedTimeoutMs) * 100))
+      : 0;
+  const armedSeconds = (armedRemainingMs / 1000).toFixed(1);
+
+  const liveHearingText = [bufferedTranscript, interimTranscript].filter(Boolean).join(' ');
+
+  const statusBadge = () => {
+    if (voiceStatus === 'armed') {
+      return (
+        <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-[#F5C84C] text-[#080808] animate-pulse">
+          Comando ({armedSeconds}s)
+        </span>
+      );
+    }
+    if (voiceStatus === 'active') {
+      return (
+        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+          {voiceMode === 'inventory' ? 'Inventario' : 'POS Activo'}
+        </span>
+      );
+    }
+    return (
+      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+        En Espera
+      </span>
+    );
+  };
 
   return (
     <>
-      {/* Live Floating Mini-Bar when Suprema is listening (standby or active) & full panel closed */}
+      {/* Live Floating Mini-Bar when Suprema is listening (standby, armed or active) & full panel closed */}
       {voiceStatus !== 'off' && !panelOpen && (
         <div className="fixed bottom-24 xl:bottom-5 right-4 z-40 max-w-sm w-[calc(100vw-2rem)] no-print">
-          <div className="bg-[#0A0A0A]/95 backdrop-blur-md text-white rounded-2xl shadow-2xl shadow-black/50 border border-[#E5A93C]/70 p-3.5 space-y-2">
+          <div className="bg-[#0A0A0A]/95 backdrop-blur-md text-white rounded-2xl shadow-2xl shadow-black/50 border border-[#E5A93C]/70 p-3.5 space-y-2 overflow-hidden">
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
@@ -99,7 +136,7 @@ export default function SupremaVoiceDock() {
                 className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
               >
                 <span className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#F5C84C] to-[#C8841E] text-[#080808]">
-                  {voiceStatus === 'active' && (
+                  {(voiceStatus === 'active' || voiceStatus === 'armed') && (
                     <span className="animate-ping absolute inline-flex h-full w-full rounded-xl bg-[#F5C84C] opacity-40" />
                   )}
                   <Mic className="w-4 h-4 relative stroke-[2.5]" />
@@ -109,26 +146,16 @@ export default function SupremaVoiceDock() {
                     <span className="text-xs font-black uppercase tracking-wider text-[#FDE073]">
                       Suprema
                     </span>
-                    <span
-                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
-                        voiceStatus === 'active'
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                          : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                      }`}
-                    >
-                      {voiceStatus === 'active'
-                        ? voiceMode === 'inventory'
-                          ? 'Inventario'
-                          : 'POS Activo'
-                        : 'En Espera'}
-                    </span>
+                    {statusBadge()}
                   </div>
                   <p className="text-[11px] text-stone-300 truncate">
-                    {interimTranscript
-                      ? `“${interimTranscript}”`
+                    {liveHearingText
+                      ? `“${liveHearingText}…”`
                       : expectingLabel ||
-                        (voiceStatus === 'standby'
-                          ? 'Di "Suprema activar" o "Suprema activar inventario"'
+                        (voiceStatus === 'armed'
+                          ? `Di tu comando ahora (${armedSeconds}s)...`
+                          : voiceStatus === 'standby'
+                          ? 'Di "Suprema" o "Torito" + comando'
                           : lastReply || 'Escuchando comandos...')}
                   </p>
                 </div>
@@ -152,6 +179,18 @@ export default function SupremaVoiceDock() {
                 </button>
               </div>
             </div>
+
+            {/* 5-second Armed Countdown Progress Bar */}
+            {voiceStatus === 'armed' && (
+              <div className="space-y-1">
+                <div className="w-full h-1.5 rounded-full bg-stone-800 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-[#FDE073] to-[#D18D24] transition-all duration-100"
+                    style={{ width: `${armedPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Active Waiting Slot Prompt */}
             {expectingLabel && (
@@ -193,7 +232,7 @@ export default function SupremaVoiceDock() {
             <div className="px-5 py-4 bg-[#070707] border-b border-[#E5A93C]/35 flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <div className="relative w-10 h-10 rounded-xl bg-gradient-to-br from-[#F5C84C] via-[#E5A93C] to-[#B8731C] flex items-center justify-center text-[#080808]">
-                  {voiceStatus === 'active' && (
+                  {(voiceStatus === 'active' || voiceStatus === 'armed') && (
                     <span className="animate-ping absolute inset-0 rounded-xl bg-[#F5C84C] opacity-30" />
                   )}
                   <Sparkles className="w-5 h-5 relative stroke-[2.3]" />
@@ -203,10 +242,12 @@ export default function SupremaVoiceDock() {
                     Agente de Voz <span className="text-[#F5C84C]">Suprema</span>
                   </h2>
                   <p className="text-[11px] text-stone-400">
-                    {voiceStatus === 'active'
-                      ? `Escucha continua activa · ${voiceMode === 'inventory' ? 'Inventario' : 'Punto de Venta'}`
+                    {voiceStatus === 'armed'
+                      ? `Esperando comando (${armedSeconds}s antes de volver a espera)`
+                      : voiceStatus === 'active'
+                      ? `Sesión continua · ${voiceMode === 'inventory' ? 'Inventario' : 'Punto de Venta'}`
                       : voiceStatus === 'standby'
-                      ? 'En espera · Di "Suprema activar"'
+                      ? 'En espera · Di "Suprema" o "Torito"'
                       : 'Micrófono apagado'}
                   </p>
                 </div>
@@ -218,7 +259,11 @@ export default function SupremaVoiceDock() {
                   title={voiceMuted ? 'Activar respuesta de voz' : 'Silenciar respuesta de voz'}
                   className="p-2 rounded-xl text-stone-300 hover:bg-white/10 cursor-pointer"
                 >
-                  {voiceMuted ? <VolumeX className="w-4 h-4 text-red-400" /> : <Volume2 className="w-4 h-4 text-[#F5C84C]" />}
+                  {voiceMuted ? (
+                    <VolumeX className="w-4 h-4 text-red-400" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-[#F5C84C]" />
+                  )}
                 </button>
                 <button
                   type="button"
@@ -230,7 +275,7 @@ export default function SupremaVoiceDock() {
               </div>
             </div>
 
-            {/* Mic Controls */}
+            {/* Mic Controls & Pause Timing Selector */}
             <div className="p-4 border-b border-stone-800 space-y-3 bg-[#141413]">
               <div className="grid grid-cols-3 gap-2">
                 <button
@@ -249,7 +294,7 @@ export default function SupremaVoiceDock() {
                   type="button"
                   onClick={() => startMicrophone('standby')}
                   className={`py-2.5 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                    voiceStatus === 'standby'
+                    voiceStatus === 'standby' || voiceStatus === 'armed'
                       ? 'bg-amber-500/25 text-[#FDE073] border border-[#E5A93C]'
                       : 'bg-white/10 text-stone-200 hover:bg-white/15'
                   }`}
@@ -270,6 +315,53 @@ export default function SupremaVoiceDock() {
                   <span>Apagar</span>
                 </button>
               </div>
+
+              {/* Pause Buffer Selector (ms between command segments) */}
+              <div className="flex items-center justify-between gap-2 bg-black/40 px-3 py-2 rounded-xl border border-stone-800">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-stone-300">
+                  <Timer className="w-3.5 h-3.5 text-[#E5A93C]" />
+                  Pausa entre frases:
+                </span>
+                <div className="inline-flex gap-1">
+                  {[
+                    { ms: 500, label: '500ms' },
+                    { ms: 750, label: '750ms' },
+                    { ms: 1100, label: '1100ms' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.ms}
+                      type="button"
+                      onClick={() => setPauseDelayMs(opt.ms)}
+                      className={`px-2 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer ${
+                        pauseDelayMs === opt.ms
+                          ? 'bg-[#E5A93C] text-[#080808]'
+                          : 'bg-white/5 text-stone-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 5s Armed Countdown inside Panel */}
+              {voiceStatus === 'armed' && (
+                <div className="p-3 rounded-xl bg-[#E5A93C]/15 border border-[#F5C84C] space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-black text-[#FDE073] flex items-center gap-1.5">
+                      <Radio className="w-3.5 h-3.5 animate-pulse" />
+                      Suprema lista — di tu comando
+                    </span>
+                    <span className="font-mono font-bold text-[#F5C84C]">{armedSeconds}s</span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-black/60 overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-[#FDE073] to-[#D18D24] transition-all duration-100"
+                      style={{ width: `${armedPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {micError && (
                 <div className="p-2.5 rounded-xl bg-red-950/70 border border-red-500/40 text-xs text-red-200">
@@ -342,7 +434,9 @@ export default function SupremaVoiceDock() {
                               </strong>
                             </div>
                             <div>
-                              <span className="text-stone-500 block text-[10px]">Movimiento ({pendingDraft.movement_type})</span>
+                              <span className="text-stone-500 block text-[10px]">
+                                Movimiento ({pendingDraft.movement_type})
+                              </span>
                               <strong className="text-emerald-400">
                                 {pendingDraft.quantity !== null
                                   ? `${formatNumber(pendingDraft.quantity)} ${pendingDraft.product.unit}`
@@ -356,9 +450,13 @@ export default function SupremaVoiceDock() {
                               </strong>
                             </div>
                             <div>
-                              <span className="text-stone-500 block text-[10px]">Precio costo</span>
+                              <span className="text-stone-500 block text-[10px]">Mayoreo</span>
                               <strong>
-                                {formatCurrency(pendingDraft.cost_price ?? pendingDraft.product.cost_price)}
+                                {pendingDraft.wholesale_price ?? pendingDraft.product.wholesale_price
+                                  ? formatCurrency(
+                                      pendingDraft.wholesale_price ?? pendingDraft.product.wholesale_price
+                                    )
+                                  : '—'}
                               </strong>
                             </div>
                           </div>
@@ -375,13 +473,17 @@ export default function SupremaVoiceDock() {
                     </div>
                   )}
 
-                  {/* Interim Live Speech */}
-                  {(interimTranscript || isSpeaking) && (
+                  {/* Interim / Buffered Live Speech */}
+                  {(liveHearingText || isSpeaking) && (
                     <div className="p-3 rounded-xl bg-white/5 border border-stone-700 text-xs">
                       <span className="text-[10px] font-bold uppercase text-[#E5A93C] block mb-1">
-                        {isSpeaking ? 'Suprema hablando...' : 'Escuchando en vivo...'}
+                        {isSpeaking
+                          ? 'Suprema hablando...'
+                          : bufferedTranscript
+                          ? `Completando frase (${pauseDelayMs}ms)...`
+                          : 'Escuchando en vivo...'}
                       </span>
-                      <p className="text-stone-200 italic">{interimTranscript || lastReply}</p>
+                      <p className="text-stone-200 italic">{liveHearingText || lastReply}</p>
                     </div>
                   )}
 
@@ -392,12 +494,12 @@ export default function SupremaVoiceDock() {
                     </p>
                     <div className="flex flex-wrap gap-1.5">
                       {[
-                        'Suprema activar',
+                        'Suprema',
                         'Torito agregar arrachera dos kilos y medio',
                         'Suprema total',
                         'Suprema pago con 1000',
+                        'Suprema ofertas',
                         'Suprema activar inventario',
-                        'Suprema actualizar inventario',
                         'Suprema alertas',
                       ].map((sample) => (
                         <button
@@ -419,7 +521,8 @@ export default function SupremaVoiceDock() {
                     </p>
                     {commandLog.length === 0 ? (
                       <p className="text-xs text-stone-500 py-6 text-center">
-                        Activa el micrófono y di <strong>“Suprema activar”</strong> o escribe un comando abajo.
+                        Pon el micrófono en <strong>En Espera</strong> y di <strong>“Suprema”</strong> o{' '}
+                        <strong>“Torito”</strong> seguido de tu comando.
                       </p>
                     ) : (
                       commandLog.map((entry) => (
@@ -483,7 +586,11 @@ export default function SupremaVoiceDock() {
                 value={typedCmd}
                 onChange={(e) => setTypedCmd(e.target.value)}
                 placeholder={
-                  expectingSlot ? 'Escribe el dato esperado...' : 'Escribe un comando (ej. Suprema total)...'
+                  expectingSlot
+                    ? 'Escribe el dato esperado...'
+                    : voiceStatus === 'armed'
+                    ? 'Escribe tu comando ahora...'
+                    : 'Escribe un comando (ej. Suprema total)...'
                 }
                 className="flex-1 px-3 py-2 rounded-xl bg-[#181817] border border-stone-700 text-xs text-white focus:border-[#E5A93C] outline-none"
               />

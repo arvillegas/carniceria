@@ -45,7 +45,7 @@ const navItems = [
 
 export default function Layout() {
   const { user, logout, lowStockAlerts } = useAuth();
-  const { voiceStatus, expectingSlot, startMicrophone, setPanelOpen } = useVoiceAgent();
+  const { voiceStatus, expectingSlot, armedRemainingMs, startMicrophone, setPanelOpen } = useVoiceAgent();
   const navigate = useNavigate();
   const location = useLocation();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -153,7 +153,7 @@ export default function Layout() {
                 type="button"
                 onClick={() => {
                   if (voiceStatus === 'off') {
-                    startMicrophone('active');
+                    startMicrophone('armed');
                     setPanelOpen(true);
                   } else {
                     setPanelOpen(true);
@@ -161,22 +161,44 @@ export default function Layout() {
                 }}
                 title="Agente de Voz Suprema"
                 className={`relative inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs sm:text-sm font-bold transition cursor-pointer ${
-                  voiceStatus === 'active'
+                  voiceStatus === 'armed'
+                    ? 'bg-gradient-to-r from-[#F5C84C] to-[#D18D24] border-[#FDE073] text-[#080808] shadow-md shadow-[#E5A93C]/30'
+                    : voiceStatus === 'active'
                     ? 'bg-[#E5A93C]/20 border-[#F5C84C] text-[#FDE073] shadow-md shadow-[#E5A93C]/20'
                     : voiceStatus === 'standby'
                     ? 'bg-white/10 border-[#E5A93C]/50 text-[#F5C84C]'
                     : 'bg-white/5 border-white/15 text-stone-200 hover:border-[#E5A93C]/60 hover:text-[#FDE073]'
                 }`}
               >
-                {voiceStatus === 'active' ? (
+                {voiceStatus === 'active' || voiceStatus === 'armed' ? (
                   <span className="relative flex h-2.5 w-2.5">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#F5C84C] opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#FDE073]" />
+                    <span
+                      className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                        voiceStatus === 'armed' ? 'bg-[#080808]' : 'bg-[#F5C84C]'
+                      }`}
+                    />
+                    <span
+                      className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                        voiceStatus === 'armed' ? 'bg-[#080808]' : 'bg-[#FDE073]'
+                      }`}
+                    />
                   </span>
                 ) : null}
-                {voiceStatus === 'off' ? <MicOff className="w-4 h-4 text-[#E5A93C]" /> : <Mic className="w-4 h-4 text-[#FDE073]" />}
+                {voiceStatus === 'off' ? (
+                  <MicOff className="w-4 h-4 text-[#E5A93C]" />
+                ) : (
+                  <Mic className={`w-4 h-4 ${voiceStatus === 'armed' ? 'text-[#080808]' : 'text-[#FDE073]'}`} />
+                )}
                 <span className="hidden sm:inline">
-                  {expectingSlot ? 'Suprema · Esperando...' : voiceStatus === 'active' ? 'Suprema Activa' : 'Suprema Voz'}
+                  {expectingSlot
+                    ? 'Suprema · Esperando...'
+                    : voiceStatus === 'armed'
+                    ? `Suprema · ${Math.ceil(armedRemainingMs / 1000)}s`
+                    : voiceStatus === 'active'
+                    ? 'Suprema Activa'
+                    : voiceStatus === 'standby'
+                    ? 'Suprema · Espera'
+                    : 'Suprema Voz'}
                 </span>
               </button>
 
