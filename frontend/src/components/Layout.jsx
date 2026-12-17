@@ -21,6 +21,7 @@ import {
   ChevronRight,
   Mic,
   MicOff,
+  Tag,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useVoiceAgent } from '../context/VoiceAgentContext';
@@ -32,6 +33,7 @@ const navItems = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/ventas', label: 'Punto de Venta', icon: ShoppingCart },
   { to: '/productos', label: 'Inventario', icon: Package },
+  { to: '/ofertas', label: 'Ofertas', icon: Tag },
   { to: '/clientes', label: 'Clientes', icon: Users },
   { to: '/reportes', label: 'Reportes y Proyecciones', icon: TrendingUp },
   { to: '/empleados', label: 'Empleados y Nóminas', icon: UserCheck },

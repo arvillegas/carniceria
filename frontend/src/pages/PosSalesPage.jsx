@@ -18,11 +18,13 @@ import {
   ArrowRightLeft,
   ChevronUp,
   X,
+  Tag,
 } from 'lucide-react';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useVoiceAgent } from '../context/VoiceAgentContext';
 import { formatCurrency, formatNumber, formatDateTime } from '../utils/format';
+import { getBestUnitPricing, getDisplayOfferForProduct, formatOfferBadge } from '../utils/pricing';
 import Modal from '../components/Modal';
 
 export default function PosSalesPage() {
@@ -33,9 +35,10 @@ export default function PosSalesPage() {
   // POS state
   const [products, setProducts] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [activeOffers, setActiveOffers] = useState([]);
   const [mainGroup, setMainGroup] = useState('Todos'); // 'Todos' | 'Carne' | 'Productos Extras'
   const [search, setSearch] = useState('');
-  const [cart, setCart] = useState([]);
+  const [cart, setCart] = useState([]); // [{ product, quantity, forceWholesale?: boolean }]
   const [selectedCustomerId, setSelectedCustomerId] = useState(''); // Optional! Default = Público General
   const [paymentMethod, setPaymentMethod] = useState('Efectivo');
   const [discount, setDiscount] = useState('');
@@ -55,9 +58,14 @@ export default function PosSalesPage() {
 
   const loadCatalogs = async () => {
     try {
-      const [pRes, cRes] = await Promise.all([api.get('/products'), api.get('/customers')]);
+      const [pRes, cRes, oRes] = await Promise.all([
+        api.get('/products'),
+        api.get('/customers'),
+        api.get('/offers/active'),
+      ]);
       setProducts(pRes.data);
       setCustomers(cRes.data);
+      setActiveOffers(oRes.data);
     } catch (err) {
       console.error(err);
     }
@@ -83,6 +91,13 @@ export default function PosSalesPage() {
     if (activeTab === 'history') loadHistory();
   }, [activeTab]);
 
+  const selectedCustomer = useMemo(() => {
+    if (!selectedCustomerId) return null;
+    return customers.find((c) => String(c.id) === String(selectedCustomerId)) || null;
+  }, [selectedCustomerId, customers]);
+
+  const selectedCustomerName = selectedCustomer ? selectedCustomer.name : 'Público General';
+
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
       if (mainGroup !== 'Todos' && p.main_group !== mainGroup) return false;
@@ -97,6 +112,27 @@ export default function PosSalesPage() {
       return true;
     });
   }, [products, mainGroup, search]);
+
+  // Enriched cart lines with live Offer & Wholesale pricing!
+  const pricedCart = useMemo(() => {
+    return cart.map((item) => {
+      const pricing = getBestUnitPricing(item.product, item.quantity, {
+        customer: selectedCustomer,
+        activeOffers,
+        forceWholesale: Boolean(item.forceWholesale),
+      });
+      const lineTotal = Number((item.quantity * pricing.unitPrice).toFixed(2));
+      const lineSavings = Number((item.quantity * pricing.savingsPerUnit).toFixed(2));
+      return { ...item, pricing, lineTotal, lineSavings };
+    });
+  }, [cart, selectedCustomer, activeOffers]);
+
+  const subtotal = useMemo(() => pricedCart.reduce((acc, item) => acc + item.lineTotal, 0), [pricedCart]);
+  const totalAutoSavings = useMemo(() => pricedCart.reduce((acc, item) => acc + item.lineSavings, 0), [pricedCart]);
+  const discValue = Math.min(subtotal, Math.max(0, Number(discount || 0)));
+  const total = Math.max(0, subtotal - discValue);
+  const paidNum = amountPaid !== '' ? Number(amountPaid) : total;
+  const change = Math.max(0, paidNum - total);
 
   const addToCart = (product) => {
     setError('');
@@ -116,7 +152,7 @@ export default function PosSalesPage() {
         return prev.map((i) => (i.product.id === product.id ? { ...i, quantity: nextQty } : i));
       }
       const initialQty = Math.min(product.stock, 1);
-      return [...prev, { product, quantity: initialQty }];
+      return [...prev, { product, quantity: initialQty, forceWholesale: false }];
     });
   };
 
@@ -139,31 +175,27 @@ export default function PosSalesPage() {
     );
   };
 
+  const toggleItemWholesale = (productId) => {
+    setCart((prev) =>
+      prev.map((item) =>
+        item.product.id === productId ? { ...item, forceWholesale: !item.forceWholesale } : item
+      )
+    );
+  };
+
   const removeFromCart = (productId) => {
     setCart((prev) => prev.filter((i) => i.product.id !== productId));
   };
-
-  const subtotal = useMemo(
-    () => cart.reduce((acc, item) => acc + item.quantity * item.product.sale_price, 0),
-    [cart]
-  );
-  const discValue = Math.min(subtotal, Math.max(0, Number(discount || 0)));
-  const total = Math.max(0, subtotal - discValue);
-  const paidNum = amountPaid !== '' ? Number(amountPaid) : total;
-  const change = Math.max(0, paidNum - total);
-
-  const selectedCustomerName = useMemo(() => {
-    if (!selectedCustomerId) return 'Público General';
-    const found = customers.find((c) => String(c.id) === String(selectedCustomerId));
-    return found ? found.name : 'Público General';
-  }, [selectedCustomerId, customers]);
 
   // Live refs so Suprema voice agent always reads/writes fresh POS state
   const stateRef = useRef({});
   stateRef.current = {
     products,
     customers,
+    activeOffers,
+    selectedCustomer,
     cart,
+    pricedCart,
     selectedCustomerId,
     paymentMethod,
     discount,
@@ -177,7 +209,15 @@ export default function PosSalesPage() {
 
   useEffect(() => {
     const computeTotal = (nextCart, nextDisc) => {
-      const sub = nextCart.reduce((acc, i) => acc + i.quantity * i.product.sale_price, 0);
+      const s = stateRef.current;
+      const sub = nextCart.reduce((acc, i) => {
+        const pr = getBestUnitPricing(i.product, i.quantity, {
+          customer: s.selectedCustomer,
+          activeOffers: s.activeOffers,
+          forceWholesale: Boolean(i.forceWholesale),
+        });
+        return acc + i.quantity * pr.unitPrice;
+      }, 0);
       const d = Math.min(sub, Math.max(0, Number(nextDisc || 0)));
       return Number(Math.max(0, sub - d).toFixed(2));
     };
@@ -210,8 +250,8 @@ export default function PosSalesPage() {
           };
         }
         const nextCart = existing
-          ? currentCart.map((i) => (i.product.id === liveProd.id ? { product: liveProd, quantity: nextQty } : i))
-          : [...currentCart, { product: liveProd, quantity: nextQty }];
+          ? currentCart.map((i) => (i.product.id === liveProd.id ? { ...i, product: liveProd, quantity: nextQty } : i))
+          : [...currentCart, { product: liveProd, quantity: nextQty, forceWholesale: false }];
         setActiveTab('pos');
         setError('');
         setCart(nextCart);
@@ -246,16 +286,19 @@ export default function PosSalesPage() {
       },
       checkoutByVoice: async () => {
         const s = stateRef.current;
-        if (!s.cart.length) return { ok: false, error: 'El carrito está vacío.' };
+        if (!s.pricedCart.length) return { ok: false, error: 'El carrito está vacío.' };
         setSubmitting(true);
         setError('');
         try {
           const payload = {
             customer_id: s.selectedCustomerId ? Number(s.selectedCustomerId) : null,
-            items: s.cart.map((i) => ({
+            items: s.pricedCart.map((i) => ({
               product_id: i.product.id,
               quantity: i.quantity,
-              unit_price: i.product.sale_price,
+              unit_price: i.pricing.unitPrice,
+              original_price: i.pricing.originalPrice,
+              pricing_tier: i.pricing.tier,
+              offer_name: i.pricing.offerName,
             })),
             discount: s.discValue,
             payment_method: s.paymentMethod,
@@ -286,16 +329,19 @@ export default function PosSalesPage() {
   }, [registerPosBridge, refreshAlerts]);
 
   const handleCompleteSale = async () => {
-    if (cart.length === 0) return;
+    if (pricedCart.length === 0) return;
     setError('');
     setSubmitting(true);
     try {
       const payload = {
         customer_id: selectedCustomerId ? Number(selectedCustomerId) : null,
-        items: cart.map((i) => ({
+        items: pricedCart.map((i) => ({
           product_id: i.product.id,
           quantity: i.quantity,
-          unit_price: i.product.sale_price,
+          unit_price: i.pricing.unitPrice,
+          original_price: i.pricing.originalPrice,
+          pricing_tier: i.pricing.tier,
+          offer_name: i.pricing.offerName,
         })),
         discount: discValue,
         payment_method: paymentMethod,
@@ -396,6 +442,12 @@ export default function PosSalesPage() {
               </option>
             ))}
           </select>
+          {selectedCustomer &&
+            (selectedCustomer.customer_type === 'Mayorista' || selectedCustomer.customer_type === 'Restaurante') && (
+              <p className="text-[11px] font-bold text-emerald-700 mt-1">
+                ✓ Tarifa de Mayoreo activa automáticamente para {selectedCustomer.customer_type}.
+              </p>
+            )}
         </div>
 
         {error && (
@@ -407,21 +459,43 @@ export default function PosSalesPage() {
 
         {/* Cart Items */}
         <div className="max-h-64 overflow-y-auto divide-y divide-stone-100 border border-stone-200/80 rounded-xl bg-white">
-          {cart.length === 0 ? (
+          {pricedCart.length === 0 ? (
             <div className="py-8 px-4 text-center text-stone-400 text-sm">
               Selecciona cortes o productos extras para agregarlos al ticket.
             </div>
           ) : (
-            cart.map(({ product, quantity }) => {
+            pricedCart.map(({ product, quantity, forceWholesale, pricing, lineTotal }) => {
               const step = product.unit === 'kg' ? 0.25 : 1;
               return (
                 <div key={product.id} className="p-3 flex flex-col gap-2">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <p className="text-sm font-bold text-stone-900 truncate">{product.name}</p>
-                      <p className="text-xs text-stone-500">
-                        {formatCurrency(product.sale_price)} / {product.unit}
-                      </p>
+                      <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                        {pricing.tier !== 'regular' ? (
+                          <>
+                            <span className="text-xs line-through text-stone-400">
+                              {formatCurrency(pricing.originalPrice)}
+                            </span>
+                            <span className="text-xs font-extrabold text-emerald-700">
+                              {formatCurrency(pricing.unitPrice)} / {product.unit}
+                            </span>
+                            <span
+                              className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-md ${
+                                pricing.tier === 'oferta'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-[#FEF5DA] text-[#87520E]'
+                              }`}
+                            >
+                              {pricing.label}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-xs text-stone-500">
+                            {formatCurrency(pricing.unitPrice)} / {product.unit}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <button
                       onClick={() => removeFromCart(product.id)}
@@ -457,10 +531,23 @@ export default function PosSalesPage() {
                         <Plus className="w-3.5 h-3.5" />
                       </button>
                       <span className="text-xs text-stone-400 ml-1">{product.unit}</span>
+
+                      {pricing.hasWholesaleAvailable && (
+                        <button
+                          type="button"
+                          onClick={() => toggleItemWholesale(product.id)}
+                          title="Alternar precio de mayoreo manual"
+                          className={`ml-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition cursor-pointer ${
+                            forceWholesale || pricing.tier === 'mayoreo'
+                              ? 'bg-[#0A0A0A] text-[#F5C84C] border-[#E5A93C]'
+                              : 'bg-stone-50 text-stone-500 border-stone-200 hover:border-stone-400'
+                          }`}
+                        >
+                          Mayoreo
+                        </button>
+                      )}
                     </div>
-                    <span className="text-sm font-extrabold text-stone-900">
-                      {formatCurrency(quantity * product.sale_price)}
-                    </span>
+                    <span className="text-sm font-extrabold text-stone-900">{formatCurrency(lineTotal)}</span>
                   </div>
                 </div>
               );
@@ -502,7 +589,7 @@ export default function PosSalesPage() {
         {/* Discount & Cash received */}
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="block text-xs font-semibold text-stone-600 mb-1">Descuento ($)</label>
+            <label className="block text-xs font-semibold text-stone-600 mb-1">Descuento Extra ($)</label>
             <input
               type="number"
               min="0"
@@ -535,9 +622,15 @@ export default function PosSalesPage() {
             <span>Subtotal</span>
             <span>{formatCurrency(subtotal)}</span>
           </div>
+          {totalAutoSavings > 0 && (
+            <div className="flex justify-between text-xs font-bold text-emerald-700">
+              <span>Ahorro (Ofertas / Mayoreo)</span>
+              <span>-{formatCurrency(totalAutoSavings)}</span>
+            </div>
+          )}
           {discValue > 0 && (
             <div className="flex justify-between text-xs text-emerald-700">
-              <span>Descuento</span>
+              <span>Descuento adicional</span>
               <span>-{formatCurrency(discValue)}</span>
             </div>
           )}
@@ -573,7 +666,7 @@ export default function PosSalesPage() {
         <div>
           <h1 className="text-2xl font-extrabold text-stone-900 tracking-tight">Punto de Venta (POS)</h1>
           <p className="text-sm text-stone-500">
-            Carne y Productos Extras ligados al inventario en tiempo real · Cliente opcional.
+            Carne y Extras ligados a inventario · Ofertas y Mayoreo automáticos · Cliente opcional.
           </p>
         </div>
         <div className="inline-flex bg-white p-1 rounded-xl border border-stone-200 self-start shadow-2xs">
@@ -659,6 +752,7 @@ export default function PosSalesPage() {
                   const outOfStock = p.stock <= 0;
                   const lowStock = p.stock > 0 && p.stock <= p.min_stock;
                   const inCart = cart.find((c) => c.product.id === p.id);
+                  const displayOffer = getDisplayOfferForProduct(p, activeOffers);
 
                   return (
                     <button
@@ -697,23 +791,50 @@ export default function PosSalesPage() {
                             {formatNumber(p.stock)} {p.unit}
                           </span>
                         </div>
-                        <h3 className="text-xs sm:text-sm font-bold text-stone-900 mt-2.5 leading-snug line-clamp-2">
+                        <h3 className="text-xs sm:text-sm font-bold text-stone-900 mt-2 leading-snug line-clamp-2">
                           {p.name}
                         </h3>
-                        <p className="text-[10px] text-stone-400 mt-0.5">{p.sku}</p>
+                        {displayOffer && (
+                          <span className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                            <Tag className="w-2.5 h-2.5" />
+                            {formatOfferBadge(displayOffer)}
+                            {displayOffer.min_quantity > 1 ? ` (≥${displayOffer.min_quantity})` : ''}
+                          </span>
+                        )}
                       </div>
 
-                      <div className="mt-3 pt-2.5 border-t border-stone-100 flex items-end justify-between gap-1">
-                        <div>
-                          <span className="text-base sm:text-lg font-extrabold text-rose-800">
-                            {formatCurrency(p.sale_price)}
-                          </span>
-                          <span className="text-[11px] text-stone-400 ml-0.5">/{p.unit}</span>
+                      <div className="mt-3 pt-2.5 border-t border-stone-100 space-y-1">
+                        <div className="flex items-end justify-between gap-1">
+                          <div>
+                            {displayOffer && displayOffer.min_quantity <= 1 ? (
+                              <div className="flex items-baseline gap-1.5">
+                                <span className="text-base sm:text-lg font-extrabold text-emerald-700">
+                                  {formatCurrency(displayOffer.preview_price)}
+                                </span>
+                                <span className="text-[11px] line-through text-stone-400">
+                                  {formatCurrency(p.sale_price)}
+                                </span>
+                              </div>
+                            ) : (
+                              <div>
+                                <span className="text-base sm:text-lg font-extrabold text-rose-800">
+                                  {formatCurrency(p.sale_price)}
+                                </span>
+                                <span className="text-[11px] text-stone-400 ml-0.5">/{p.unit}</span>
+                              </div>
+                            )}
+                          </div>
+                          {inCart && (
+                            <span className="px-2 py-0.5 rounded-lg bg-rose-800 text-[#F3D285] text-[11px] font-extrabold shrink-0">
+                              {formatNumber(inCart.quantity)} {p.unit}
+                            </span>
+                          )}
                         </div>
-                        {inCart && (
-                          <span className="px-2 py-0.5 rounded-lg bg-rose-800 text-[#F3D285] text-[11px] font-extrabold shrink-0">
-                            {formatNumber(inCart.quantity)} {p.unit}
-                          </span>
+                        {p.wholesale_price && (
+                          <p className="text-[10px] font-semibold text-stone-500">
+                            Mayoreo: <strong className="text-stone-800">{formatCurrency(p.wholesale_price)}</strong> (≥
+                            {formatNumber(p.wholesale_min_qty)} {p.unit})
+                          </p>
                         )}
                       </div>
                     </button>
@@ -882,7 +1003,7 @@ export default function PosSalesPage() {
           <div className="space-y-4">
             <div className="text-center pb-3 border-b border-dashed border-stone-300">
               <h4 className="font-black text-lg text-rose-900 tracking-tight">CARNICERÍA SUPREMA</h4>
-              <p className="text-[11px] text-amber-700 font-semibold uppercase tracking-widest">Cortes Finos &amp; Calidad</p>
+              <p className="text-[11px] text-amber-700 font-semibold uppercase tracking-widest">Cortes Selectos</p>
               <p className="text-xs text-stone-500 mt-1">Cliente: {receiptSale.customer_name}</p>
               <p className="text-xs text-stone-500">Pago: {receiptSale.payment_method}</p>
             </div>
@@ -894,6 +1015,11 @@ export default function PosSalesPage() {
                     <p className="font-semibold text-stone-800">{it.product_name}</p>
                     <p className="text-xs text-stone-500">
                       {formatNumber(it.quantity)} {it.unit} × {formatCurrency(it.unit_price)}
+                      {it.pricing_tier && it.pricing_tier !== 'regular' && (
+                        <span className="ml-1.5 text-[10px] font-bold text-emerald-700 uppercase">
+                          ({it.pricing_tier === 'oferta' ? it.offer_name || 'Oferta' : 'Mayoreo'})
+                        </span>
+                      )}
                     </p>
                   </div>
                   <span className="font-bold text-stone-900">{formatCurrency(it.subtotal)}</span>

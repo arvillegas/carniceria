@@ -207,11 +207,13 @@ export function VoiceAgentProvider({ children }) {
       return;
     }
 
-    const { product, movement_type, quantity, sale_price, cost_price } = draft;
+    const { product, movement_type, quantity, sale_price, cost_price, wholesale_price, wholesale_cost } = draft;
     const hasStockChange = quantity !== null && quantity !== undefined && Number(quantity) >= 0 && movement_type;
     const hasPriceChange =
       (sale_price !== null && sale_price !== undefined && Number(sale_price) !== Number(product.sale_price)) ||
-      (cost_price !== null && cost_price !== undefined && Number(cost_price) !== Number(product.cost_price));
+      (cost_price !== null && cost_price !== undefined && Number(cost_price) !== Number(product.cost_price)) ||
+      (wholesale_price !== null && wholesale_price !== undefined) ||
+      (wholesale_cost !== null && wholesale_cost !== undefined);
 
     if (!hasStockChange && !hasPriceChange) {
       speak(
@@ -221,30 +223,16 @@ export function VoiceAgentProvider({ children }) {
     }
 
     try {
-      let updatedStock = product.stock;
-      if (hasStockChange) {
-        const res = await api.post(`/products/${product.id}/adjust-stock`, {
-          movement_type,
-          quantity: Number(quantity),
-          notes: 'Actualización por voz (Suprema)',
-        });
-        updatedStock = res.data.new_stock;
-      }
-
-      if (hasPriceChange) {
-        await api.put(`/products/${product.id}`, {
-          sku: product.sku,
-          name: product.name,
-          main_group: product.main_group,
-          category: product.category,
-          unit: product.unit,
-          cost_price: cost_price ?? product.cost_price,
-          sale_price: sale_price ?? product.sale_price,
-          min_stock: product.min_stock,
-          supplier_id: product.supplier_id || null,
-          active: true,
-        });
-      }
+      const res = await api.post(`/products/${product.id}/adjust-stock`, {
+        movement_type: hasStockChange ? movement_type : 'solo_precio',
+        quantity: hasStockChange ? Number(quantity) : 0,
+        cost_price: cost_price ?? product.cost_price,
+        sale_price: sale_price ?? product.sale_price,
+        wholesale_cost: wholesale_cost ?? product.wholesale_cost,
+        wholesale_price: wholesale_price ?? product.wholesale_price,
+        notes: 'Actualización por voz (Suprema)',
+      });
+      const updatedStock = res.data.new_stock;
 
       await Promise.all([
         refreshCatalogCache(),
@@ -571,14 +559,20 @@ export function VoiceAgentProvider({ children }) {
         const updatesSpoken = [];
 
         // Check price update ("precio 310", "precio venta 310", "precio costo 200")
-        const hasPriceWord = /\b(?:precio|cuesta|vale|pesos)\b/.test(cmd);
+        const hasPriceWord = /\b(?:precio|costo|cuesta|vale|pesos)\b/.test(cmd);
         const hasQtyWord = /\b(?:kilo|kilos|kilogramo|gramo|gramos|pieza|piezas|paquete|bolsa|bolsas|cantidad|stock|entrada|salida|merma|fijar|ajuste|sumar|restar|medio|cuarto)\b/.test(cmd);
 
         if (hasPriceWord) {
-          const priceSegment = cmd.slice(cmd.search(/\b(?:precio|cuesta|vale)\b/));
+          const priceSegment = cmd.slice(cmd.search(/\b(?:precio|cuesta|vale|costo)\b/));
           const pVal = parseMoneyAmount(priceSegment);
           if (pVal !== null && pVal >= 0) {
-            if (/\bcosto\b/.test(priceSegment)) {
+            if (/\bcosto\b/.test(priceSegment) && /\bmayoreo\b/.test(priceSegment)) {
+              nextDraft.wholesale_cost = pVal;
+              updatesSpoken.push(`costo mayoreo ${speakableMoney(pVal)}`);
+            } else if (/\bmayoreo\b/.test(priceSegment)) {
+              nextDraft.wholesale_price = pVal;
+              updatesSpoken.push(`precio mayoreo ${speakableMoney(pVal)}`);
+            } else if (/\bcosto\b/.test(priceSegment)) {
               nextDraft.cost_price = pVal;
               updatesSpoken.push(`precio costo ${speakableMoney(pVal)}`);
             } else {
@@ -632,6 +626,24 @@ export function VoiceAgentProvider({ children }) {
         updateDraft(null);
         updateExpecting('inv_product');
         speak('Listo para actualizar inventario. ¿Qué producto deseas actualizar?');
+        return;
+      }
+
+      if (/\b(?:ofertas|promociones)\b/.test(cmd)) {
+        try {
+          const { data: activeOffers } = await api.get('/offers/active');
+          if (/\b(?:ir\s+a|abrir|ver)\b/.test(cmd)) {
+            navigate('/ofertas');
+          }
+          if (!activeOffers.length) {
+            speak('Actualmente no hay ofertas vigentes.');
+          } else {
+            const list = activeOffers.slice(0, 4).map((o) => o.name).join(', ');
+            speak(`Hay ${activeOffers.length} ofertas vigentes: ${list}.`);
+          }
+        } catch {
+          speak('No pude consultar las ofertas en este momento.');
+        }
         return;
       }
 

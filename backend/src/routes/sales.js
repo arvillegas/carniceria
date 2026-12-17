@@ -154,6 +154,12 @@ router.post('/', async (req, res, next) => {
       }
 
       const unitPrice = item.unit_price !== undefined ? Number(item.unit_price) : Number(prod.sale_price);
+      const originalPrice =
+        item.original_price !== undefined && item.original_price !== null
+          ? Number(item.original_price)
+          : Number(prod.sale_price);
+      const pricingTier = item.pricing_tier || 'regular';
+      const offerName = item.offer_name || null;
       const lineSub = Number((qty * unitPrice).toFixed(2));
       subtotal += lineSub;
 
@@ -162,6 +168,9 @@ router.post('/', async (req, res, next) => {
         prod,
         qty,
         unitPrice,
+        originalPrice,
+        pricingTier,
+        offerName,
         lineSub,
         prevStock: currentStock,
         newStock,
@@ -197,9 +206,22 @@ router.post('/', async (req, res, next) => {
 
     for (const it of processedItems) {
       await client.query(
-        `INSERT INTO sale_items (sale_id, product_id, product_name, product_group, unit, quantity, unit_price, cost_price, subtotal)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [sale.id, it.prod.id, it.prod.name, it.prod.main_group, it.prod.unit, it.qty, it.unitPrice, it.prod.cost_price, it.lineSub]
+        `INSERT INTO sale_items (sale_id, product_id, product_name, product_group, unit, quantity, unit_price, cost_price, subtotal, pricing_tier, offer_name, original_price)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [
+          sale.id,
+          it.prod.id,
+          it.prod.name,
+          it.prod.main_group,
+          it.prod.unit,
+          it.qty,
+          it.unitPrice,
+          it.prod.cost_price,
+          it.lineSub,
+          it.pricingTier,
+          it.offerName,
+          it.originalPrice,
+        ]
       );
 
       await client.query('UPDATE products SET stock = $1, updated_at = NOW() WHERE id = $2', [it.newStock, it.prod.id]);
@@ -225,6 +247,9 @@ router.post('/', async (req, res, next) => {
         unit: i.prod.unit,
         quantity: i.qty,
         unit_price: i.unitPrice,
+        original_price: i.originalPrice,
+        pricing_tier: i.pricingTier,
+        offer_name: i.offerName,
         subtotal: i.lineSub,
       })),
       low_stock_warnings: lowStockWarnings,

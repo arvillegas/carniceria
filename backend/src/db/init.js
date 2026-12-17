@@ -134,6 +134,9 @@ CREATE TABLE IF NOT EXISTS products (
   unit VARCHAR(20) NOT NULL DEFAULT 'kg',
   cost_price NUMERIC(10,2) NOT NULL DEFAULT 0,
   sale_price NUMERIC(10,2) NOT NULL DEFAULT 0,
+  wholesale_cost NUMERIC(10,2),
+  wholesale_price NUMERIC(10,2),
+  wholesale_min_qty NUMERIC(12,3) NOT NULL DEFAULT 5,
   stock NUMERIC(12,3) NOT NULL DEFAULT 0,
   min_stock NUMERIC(12,3) NOT NULL DEFAULT 5,
   supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL,
@@ -283,6 +286,33 @@ CREATE TABLE IF NOT EXISTS payments (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS offers (
+  id SERIAL PRIMARY KEY,
+  name VARCHAR(150) NOT NULL,
+  description TEXT,
+  offer_type VARCHAR(30) NOT NULL DEFAULT 'percentage' CHECK (offer_type IN ('percentage', 'fixed_price', 'fixed_discount')),
+  discount_value NUMERIC(10,2) NOT NULL DEFAULT 0,
+  scope VARCHAR(30) NOT NULL DEFAULT 'product' CHECK (scope IN ('product', 'group', 'category', 'all')),
+  product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+  target_group VARCHAR(40),
+  target_category VARCHAR(80),
+  min_quantity NUMERIC(12,3) NOT NULL DEFAULT 0,
+  start_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  end_date DATE NOT NULL,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Idempotent column upgrades for existing databases
+ALTER TABLE products ADD COLUMN IF NOT EXISTS wholesale_cost NUMERIC(10,2);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS wholesale_price NUMERIC(10,2);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS wholesale_min_qty NUMERIC(12,3) NOT NULL DEFAULT 5;
+
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS pricing_tier VARCHAR(30) DEFAULT 'regular';
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS offer_name VARCHAR(150);
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS original_price NUMERIC(10,2);
+
 CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(sale_date);
 CREATE INDEX IF NOT EXISTS idx_sales_status ON sales(status);
 CREATE INDEX IF NOT EXISTS idx_sale_items_sale ON sale_items(sale_id);
@@ -291,6 +321,7 @@ CREATE INDEX IF NOT EXISTS idx_products_group ON products(main_group);
 CREATE INDEX IF NOT EXISTS idx_products_stock ON products(stock, min_stock);
 CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
 CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date);
+CREATE INDEX IF NOT EXISTS idx_offers_active_dates ON offers(active, start_date, end_date);
 `;
 
 async function seedData(pool) {
@@ -577,6 +608,45 @@ async function seedData(pool) {
   }
 }
 
+async function seedWholesaleAndOffers(pool) {
+  // Populate sensible default wholesale cost & sale price where not yet set
+  await pool.query(
+    `UPDATE products
+     SET wholesale_cost = COALESCE(wholesale_cost, ROUND(cost_price * 0.92, 2)),
+         wholesale_price = COALESCE(wholesale_price, ROUND(sale_price * 0.88, 2)),
+         wholesale_min_qty = COALESCE(wholesale_min_qty, CASE WHEN unit = 'kg' THEN 5 ELSE 6 END)
+     WHERE wholesale_price IS NULL OR wholesale_cost IS NULL`
+  );
+
+  const offerCnt = await pool.query('SELECT COUNT(*)::int AS cnt FROM offers');
+  if (offerCnt.rows[0].cnt === 0) {
+    const arrachera = await pool.query("SELECT id FROM products WHERE sku = 'CAR-RES-001' LIMIT 1");
+    const carbon = await pool.query("SELECT id FROM products WHERE sku = 'EXT-CAR-001' LIMIT 1");
+
+    if (arrachera.rowCount > 0) {
+      await pool.query(
+        `INSERT INTO offers (name, description, offer_type, discount_value, scope, product_id, min_quantity, start_date, end_date, active)
+         VALUES ('Especial Parrillero Arrachera', 'Precio especial en Arrachera Marinada Premium', 'fixed_price', 259.00, 'product', $1, 1, CURRENT_DATE - 2, CURRENT_DATE + 30, TRUE)`,
+        [arrachera.rows[0].id]
+      );
+    }
+
+    await pool.query(
+      `INSERT INTO offers (name, description, offer_type, discount_value, scope, target_category, min_quantity, start_date, end_date, active)
+       VALUES ('Semana del Pollo Fresco 10%', '10% de descuento en toda la categoría Pollo', 'percentage', 10.00, 'category', 'Pollo', 0, CURRENT_DATE - 1, CURRENT_DATE + 20, TRUE)`
+    );
+
+    if (carbon.rowCount > 0) {
+      await pool.query(
+        `INSERT INTO offers (name, description, offer_type, discount_value, scope, product_id, min_quantity, start_date, end_date, active)
+         VALUES ('Descuento Carbón 2+ Bolsas', '$15 menos por bolsa al llevar 2 o más', 'fixed_discount', 15.00, 'product', $1, 2, CURRENT_DATE, CURRENT_DATE + 30, TRUE)`,
+        [carbon.rows[0].id]
+      );
+    }
+    console.log('Seeded initial wholesale pricing and offers.');
+  }
+}
+
 async function initDB() {
   await ensureDatabaseExists();
   const pool = new Pool({
@@ -588,6 +658,7 @@ async function initDB() {
     await pool.query(schemaSQL);
     console.log('Database schema verified/created.');
     await seedData(pool);
+    await seedWholesaleAndOffers(pool);
   } finally {
     await pool.end();
   }

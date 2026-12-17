@@ -13,6 +13,7 @@ import ExpensesPage from './pages/ExpensesPage';
 import SuppliersPage from './pages/SuppliersPage';
 import PaymentsPage from './pages/PaymentsPage';
 import UsersSecurityPage from './pages/UsersSecurityPage';
+import OffersPage from './pages/OffersPage';
 
 function ProtectedRoute({ children, adminOnly = false }) {
   const { user, loading } = useAuth();
@@ -46,6 +47,7 @@ export default function App() {
             <Route index element={<DashboardPage />} />
             <Route path="ventas" element={<PosSalesPage />} />
             <Route path="productos" element={<ProductsInventoryPage />} />
+            <Route path="ofertas" element={<OffersPage />} />
             <Route path="clientes" element={<CustomersPage />} />
             <Route path="reportes" element={<ReportsProjectionsPage />} />
             <Route path="empleados" element={<EmployeesPayrollPage />} />

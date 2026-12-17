@@ -17,6 +17,7 @@ const employeesRoutes = require('./routes/employees');
 const expensesRoutes = require('./routes/expenses');
 const suppliersRoutes = require('./routes/suppliers');
 const paymentsRoutes = require('./routes/payments');
+const offersRoutes = require('./routes/offers');
 
 const app = express();
 const PORT = process.env.PORT || 4100;
@@ -76,6 +77,7 @@ app.use('/api/employees', employeesRoutes);
 app.use('/api/expenses', expensesRoutes);
 app.use('/api/suppliers', suppliersRoutes);
 app.use('/api/payments', paymentsRoutes);
+app.use('/api/offers', offersRoutes);
 
 // Optional full-stack static serving (ideal for single-service deploy on Render/Railway)
 const frontendDistPath = path.resolve(__dirname, '../../frontend/dist');

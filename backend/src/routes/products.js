@@ -5,6 +5,25 @@ const { authenticateToken } = require('../middleware/auth');
 const router = express.Router();
 router.use(authenticateToken);
 
+function formatProduct(r) {
+  return {
+    ...r,
+    cost_price: Number(r.cost_price),
+    sale_price: Number(r.sale_price),
+    wholesale_cost: r.wholesale_cost !== null && r.wholesale_cost !== undefined ? Number(r.wholesale_cost) : null,
+    wholesale_price: r.wholesale_price !== null && r.wholesale_price !== undefined ? Number(r.wholesale_price) : null,
+    wholesale_min_qty: r.wholesale_min_qty !== null && r.wholesale_min_qty !== undefined ? Number(r.wholesale_min_qty) : 5,
+    stock: Number(r.stock),
+    min_stock: Number(r.min_stock),
+  };
+}
+
+function parseOptionalNumber(val) {
+  if (val === '' || val === null || val === undefined) return null;
+  const n = Number(val);
+  return isNaN(n) ? null : n;
+}
+
 // GET /api/products
 router.get('/', async (req, res, next) => {
   try {
@@ -43,15 +62,7 @@ router.get('/', async (req, res, next) => {
       params
     );
 
-    res.json(
-      result.rows.map((r) => ({
-        ...r,
-        cost_price: Number(r.cost_price),
-        sale_price: Number(r.sale_price),
-        stock: Number(r.stock),
-        min_stock: Number(r.min_stock),
-      }))
-    );
+    res.json(result.rows.map(formatProduct));
   } catch (err) {
     next(err);
   }
@@ -61,21 +72,15 @@ router.get('/', async (req, res, next) => {
 router.get('/alerts/low-stock', async (req, res, next) => {
   try {
     const result = await pool.query(
-      `SELECT p.id, p.sku, p.name, p.main_group, p.category, p.unit, p.stock, p.min_stock, p.cost_price,
+      `SELECT p.id, p.sku, p.name, p.main_group, p.category, p.unit, p.stock, p.min_stock,
+              p.cost_price, p.sale_price, p.wholesale_cost, p.wholesale_price, p.wholesale_min_qty,
               s.id AS supplier_id, s.name AS supplier_name, s.phone AS supplier_phone
        FROM products p
        LEFT JOIN suppliers s ON s.id = p.supplier_id
        WHERE p.active = TRUE AND p.stock <= p.min_stock
        ORDER BY (p.stock - p.min_stock) ASC`
     );
-    res.json(
-      result.rows.map((r) => ({
-        ...r,
-        stock: Number(r.stock),
-        min_stock: Number(r.min_stock),
-        cost_price: Number(r.cost_price),
-      }))
-    );
+    res.json(result.rows.map(formatProduct));
   } catch (err) {
     next(err);
   }
@@ -122,7 +127,8 @@ router.post('/', async (req, res, next) => {
   try {
     const {
       sku, name, main_group, category, unit,
-      cost_price, sale_price, stock, min_stock, supplier_id,
+      cost_price, sale_price, wholesale_cost, wholesale_price, wholesale_min_qty,
+      stock, min_stock, supplier_id,
     } = req.body;
 
     if (!sku || !name) {
@@ -131,8 +137,12 @@ router.post('/', async (req, res, next) => {
 
     await client.query('BEGIN');
     const result = await client.query(
-      `INSERT INTO products (sku, name, main_group, category, unit, cost_price, sale_price, stock, min_stock, supplier_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+      `INSERT INTO products (
+         sku, name, main_group, category, unit,
+         cost_price, sale_price, wholesale_cost, wholesale_price, wholesale_min_qty,
+         stock, min_stock, supplier_id
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
       [
         sku.trim().toUpperCase(),
         name.trim(),
@@ -141,6 +151,9 @@ router.post('/', async (req, res, next) => {
         unit || 'kg',
         Number(cost_price || 0),
         Number(sale_price || 0),
+        parseOptionalNumber(wholesale_cost),
+        parseOptionalNumber(wholesale_price),
+        parseOptionalNumber(wholesale_min_qty) ?? 5,
         Number(stock || 0),
         Number(min_stock || 5),
         supplier_id || null,
@@ -157,7 +170,7 @@ router.post('/', async (req, res, next) => {
     }
 
     await client.query('COMMIT');
-    res.status(201).json(created);
+    res.status(201).json(formatProduct(created));
   } catch (err) {
     await client.query('ROLLBACK');
     if (err.code === '23505') {
@@ -175,15 +188,16 @@ router.put('/:id', async (req, res, next) => {
     const { id } = req.params;
     const {
       sku, name, main_group, category, unit,
-      cost_price, sale_price, min_stock, supplier_id, active,
+      cost_price, sale_price, wholesale_cost, wholesale_price, wholesale_min_qty,
+      min_stock, supplier_id, active,
     } = req.body;
 
     const result = await pool.query(
       `UPDATE products
        SET sku=$1, name=$2, main_group=$3, category=$4, unit=$5,
-           cost_price=$6, sale_price=$7, min_stock=$8, supplier_id=$9,
-           active=COALESCE($10, active), updated_at=NOW()
-       WHERE id=$11 RETURNING *`,
+           cost_price=$6, sale_price=$7, wholesale_cost=$8, wholesale_price=$9, wholesale_min_qty=$10,
+           min_stock=$11, supplier_id=$12, active=COALESCE($13, active), updated_at=NOW()
+       WHERE id=$14 RETURNING *`,
       [
         sku.trim().toUpperCase(),
         name.trim(),
@@ -192,6 +206,9 @@ router.put('/:id', async (req, res, next) => {
         unit || 'kg',
         Number(cost_price || 0),
         Number(sale_price || 0),
+        parseOptionalNumber(wholesale_cost),
+        parseOptionalNumber(wholesale_price),
+        parseOptionalNumber(wholesale_min_qty) ?? 5,
         Number(min_stock || 5),
         supplier_id || null,
         active,
@@ -200,7 +217,7 @@ router.put('/:id', async (req, res, next) => {
     );
 
     if (result.rowCount === 0) return res.status(404).json({ error: 'Producto no encontrado.' });
-    res.json(result.rows[0]);
+    res.json(formatProduct(result.rows[0]));
   } catch (err) {
     if (err.code === '23505') {
       return res.status(409).json({ error: 'Ya existe un producto con ese SKU.' });
@@ -209,18 +226,29 @@ router.put('/:id', async (req, res, next) => {
   }
 });
 
-// POST /api/products/:id/adjust-stock
+// POST /api/products/:id/adjust-stock (Also allows editing cost_price, sale_price, and wholesale prices!)
 router.post('/:id/adjust-stock', async (req, res, next) => {
   const client = await pool.connect();
   try {
     const { id } = req.params;
-    const { movement_type, quantity, notes } = req.body;
-    const qty = Number(quantity);
+    const {
+      movement_type = 'entrada',
+      quantity = 0,
+      notes = '',
+      cost_price,
+      sale_price,
+      wholesale_cost,
+      wholesale_price,
+      wholesale_min_qty,
+    } = req.body;
 
-    if (!['entrada', 'salida', 'ajuste', 'merma'].includes(movement_type)) {
+    const allowedMovements = ['entrada', 'salida', 'ajuste', 'merma', 'solo_precio'];
+    if (!allowedMovements.includes(movement_type)) {
       return res.status(400).json({ error: 'Tipo de movimiento inválido.' });
     }
-    if (isNaN(qty) || qty < 0) {
+
+    const qty = movement_type === 'solo_precio' ? 0 : Number(quantity);
+    if (movement_type !== 'solo_precio' && (isNaN(qty) || qty < 0)) {
       return res.status(400).json({ error: 'Cantidad inválida.' });
     }
 
@@ -231,22 +259,78 @@ router.post('/:id/adjust-stock', async (req, res, next) => {
       return res.status(404).json({ error: 'Producto no encontrado.' });
     }
 
-    const prevStock = Number(prodRes.rows[0].stock);
+    const prod = prodRes.rows[0];
+    const prevStock = Number(prod.stock);
     let newStock = prevStock;
+
     if (movement_type === 'entrada') {
-      newStock = prevStock + qty;
+      newStock = Number((prevStock + qty).toFixed(3));
     } else if (movement_type === 'salida' || movement_type === 'merma') {
-      newStock = Math.max(0, prevStock - qty);
+      newStock = Number(Math.max(0, prevStock - qty).toFixed(3));
     } else if (movement_type === 'ajuste') {
-      newStock = qty; // exact physical count
+      newStock = Number(qty.toFixed(3));
     }
 
-    await client.query('UPDATE products SET stock = $1, updated_at = NOW() WHERE id = $2', [newStock, id]);
+    // Resolve optional updated prices (keep existing if omitted)
+    const nextCost = cost_price !== undefined && cost_price !== '' ? Number(cost_price) : Number(prod.cost_price);
+    const nextSale = sale_price !== undefined && sale_price !== '' ? Number(sale_price) : Number(prod.sale_price);
+    const nextWCost =
+      wholesale_cost !== undefined ? parseOptionalNumber(wholesale_cost) : parseOptionalNumber(prod.wholesale_cost);
+    const nextWPrice =
+      wholesale_price !== undefined ? parseOptionalNumber(wholesale_price) : parseOptionalNumber(prod.wholesale_price);
+    const nextWMin =
+      wholesale_min_qty !== undefined && wholesale_min_qty !== ''
+        ? Number(wholesale_min_qty)
+        : Number(prod.wholesale_min_qty ?? 5);
 
+    if (isNaN(nextCost) || nextCost < 0 || isNaN(nextSale) || nextSale < 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Los precios de costo y venta deben ser números válidos mayores o iguales a 0.' });
+    }
+
+    const updatedRes = await client.query(
+      `UPDATE products
+       SET stock = $1,
+           cost_price = $2,
+           sale_price = $3,
+           wholesale_cost = $4,
+           wholesale_price = $5,
+           wholesale_min_qty = $6,
+           updated_at = NOW()
+       WHERE id = $7
+       RETURNING *`,
+      [newStock, nextCost, nextSale, nextWCost, nextWPrice, nextWMin, id]
+    );
+
+    // Build descriptive audit note including any price adjustments
+    const priceChanges = [];
+    if (nextCost !== Number(prod.cost_price)) priceChanges.push(`Costo: $${Number(prod.cost_price)}→$${nextCost}`);
+    if (nextSale !== Number(prod.sale_price)) priceChanges.push(`Venta: $${Number(prod.sale_price)}→$${nextSale}`);
+    if (nextWCost !== parseOptionalNumber(prod.wholesale_cost)) {
+      priceChanges.push(`Costo Mayoreo: $${nextWCost ?? 'N/A'}`);
+    }
+    if (nextWPrice !== parseOptionalNumber(prod.wholesale_price)) {
+      priceChanges.push(`Venta Mayoreo: $${nextWPrice ?? 'N/A'}`);
+    }
+
+    const baseNote =
+      notes?.trim() || (movement_type === 'solo_precio' ? 'Actualización de precios' : 'Ajuste manual de inventario');
+    const finalNote = priceChanges.length > 0 ? `${baseNote} (${priceChanges.join(', ')})` : baseNote;
+
+    const dbMovType = movement_type === 'solo_precio' ? 'ajuste' : movement_type;
     const movRes = await client.query(
       `INSERT INTO inventory_movements (product_id, movement_type, quantity, previous_stock, new_stock, reference_type, notes, user_id)
-       VALUES ($1, $2, $3, $4, $5, 'ajuste_manual', $6, $7) RETURNING *`,
-      [id, movement_type, qty, prevStock, newStock, notes || 'Ajuste manual de inventario', req.user.id]
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [
+        id,
+        dbMovType,
+        qty,
+        prevStock,
+        newStock,
+        movement_type === 'solo_precio' ? 'actualizacion_precios' : 'ajuste_manual',
+        finalNote,
+        req.user.id,
+      ]
     );
 
     await client.query('COMMIT');
@@ -254,6 +338,7 @@ router.post('/:id/adjust-stock', async (req, res, next) => {
       product_id: Number(id),
       previous_stock: prevStock,
       new_stock: newStock,
+      product: formatProduct(updatedRes.rows[0]),
       movement: movRes.rows[0],
     });
   } catch (err) {
@@ -267,7 +352,10 @@ router.post('/:id/adjust-stock', async (req, res, next) => {
 // DELETE /api/products/:id (soft delete)
 router.delete('/:id', async (req, res, next) => {
   try {
-    const result = await pool.query('UPDATE products SET active = FALSE, updated_at = NOW() WHERE id = $1 RETURNING id', [req.params.id]);
+    const result = await pool.query(
+      'UPDATE products SET active = FALSE, updated_at = NOW() WHERE id = $1 RETURNING id',
+      [req.params.id]
+    );
     if (result.rowCount === 0) return res.status(404).json({ error: 'Producto no encontrado.' });
     res.json({ message: 'Producto desactivado correctamente.' });
   } catch (err) {
