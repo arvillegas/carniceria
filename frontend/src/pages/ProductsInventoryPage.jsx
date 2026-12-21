@@ -340,6 +340,10 @@ export default function ProductsInventoryPage() {
 
           {/* Table */}
           <div className="bg-white rounded-2xl border border-stone-200 shadow-2xs overflow-hidden">
+            <div className="px-4 py-2 bg-stone-50/70 border-b border-stone-100 text-xs text-stone-500 flex items-center justify-between">
+              <span>Haz clic en cualquier parte de un producto para actualizar su stock y precios.</span>
+              <span className="font-semibold text-stone-700">{products.length} producto(s)</span>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead className="bg-stone-50 text-stone-500 text-xs uppercase">
@@ -374,13 +378,15 @@ export default function ProductsInventoryPage() {
                         <tr
                           id={`inv-row-${p.id}`}
                           key={p.id}
-                          className={
+                          onClick={() => openAdjustModal(p)}
+                          title="Clic para actualizar stock y precios"
+                          className={`cursor-pointer transition ${
                             highlightedId === p.id
-                              ? 'bg-[#FEF5DA] ring-2 ring-inset ring-[#E5A93C] transition'
+                              ? 'bg-[#FEF5DA] ring-2 ring-inset ring-[#E5A93C]'
                               : p.is_low_stock
-                              ? 'bg-amber-50/40 hover:bg-amber-50'
-                              : 'hover:bg-stone-50'
-                          }
+                              ? 'bg-amber-50/40 hover:bg-[#FEF5DA]/75'
+                              : 'hover:bg-[#FEF8E7]'
+                          }`}
                         >
                           <td className="px-4 py-3">
                             <div className="flex items-center gap-2 flex-wrap">
@@ -454,11 +460,11 @@ export default function ProductsInventoryPage() {
                             </p>
                           </td>
                           <td className="px-4 py-3 text-stone-600 text-xs">{p.supplier_name || '—'}</td>
-                          <td className="px-4 py-3 text-right whitespace-nowrap space-x-1">
+                          <td className="px-4 py-3 text-right whitespace-nowrap space-x-1.5" onClick={(e) => e.stopPropagation()}>
                             <button
                               onClick={() => openAdjustModal(p)}
                               title="Actualizar stock y precios"
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-stone-100 hover:bg-rose-100 hover:text-rose-800 text-xs font-semibold text-stone-700 cursor-pointer"
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0A0A0A] hover:bg-[#242320] text-[#F5C84C] text-xs font-bold shadow-2xs transition cursor-pointer"
                             >
                               <ArrowUpDown className="w-3.5 h-3.5" />
                               <span>Stock / Precios</span>
@@ -466,14 +472,14 @@ export default function ProductsInventoryPage() {
                             <button
                               onClick={() => openEditModal(p)}
                               title="Editar producto"
-                              className="p-1.5 rounded-lg text-stone-500 hover:bg-stone-100 hover:text-stone-900 cursor-pointer"
+                              className="p-2 rounded-xl text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 cursor-pointer"
                             >
                               <Edit3 className="w-4 h-4" />
                             </button>
                             <button
                               onClick={() => handleDeleteProduct(p)}
                               title="Desactivar"
-                              className="p-1.5 rounded-lg text-stone-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                              className="p-2 rounded-xl text-stone-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
