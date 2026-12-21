@@ -17,6 +17,7 @@ import {
   CreditCard,
   Clock,
   XCircle,
+  Lock,
 } from 'lucide-react';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
@@ -443,13 +444,47 @@ export default function ProductsInventoryPage() {
 
           <button
             onClick={openCreateModal}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs sm:text-sm font-semibold shadow-xs cursor-pointer"
+            disabled={!activeSession}
+            title={
+              activeSession
+                ? 'Crear nuevo producto'
+                : 'Inicia el proceso de actualización de inventario para habilitar la edición'
+            }
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition ${
+              activeSession
+                ? 'bg-rose-700 hover:bg-rose-800 text-white cursor-pointer'
+                : 'bg-stone-200 text-stone-400 cursor-not-allowed'
+            }`}
           >
-            <Plus className="w-4 h-4" />
+            {activeSession ? <Plus className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
             <span>Nuevo Producto</span>
           </button>
         </div>
       </div>
+
+      {/* LOCKED NOTICE BANNER WHEN NO INVENTORY UPDATE SESSION IS ACTIVE */}
+      {!activeSession && activeTab === 'catalog' && (
+        <div className="bg-stone-900 text-stone-100 rounded-2xl border border-stone-700 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="p-2 rounded-xl bg-white/10 text-[#F5C84C] shrink-0">
+              <Lock className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-sm font-bold text-white">Edición de inventario en modo solo lectura</p>
+              <p className="text-xs text-stone-300 mt-0.5">
+                Inicia el proceso de actualización (o di <strong className="text-[#FDE073]">«Suprema iniciar inventario»</strong>) para habilitar cambios de stock, precios y productos.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setStartSessionModalOpen(true)}
+            className="shrink-0 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-[#F5C84C] to-[#C8841E] hover:from-[#FDE073] hover:to-[#E5A93C] text-[#080808] text-xs font-black cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>Iniciar Actualización</span>
+          </button>
+        </div>
+      )}
 
       {/* LIVE ACTIVE INVENTORY UPDATE SESSION BANNER */}
       {activeSession && (
@@ -569,7 +604,11 @@ export default function ProductsInventoryPage() {
           {/* Table */}
           <div className="bg-white rounded-2xl border border-stone-200 shadow-2xs overflow-hidden">
             <div className="px-4 py-2 bg-stone-50/70 border-b border-stone-100 text-xs text-stone-500 flex items-center justify-between">
-              <span>Haz clic en cualquier parte de un producto para actualizar su stock y precios.</span>
+              <span>
+                {activeSession
+                  ? 'Edición habilitada: haz clic en cualquier parte de un producto para actualizar su stock y precios.'
+                  : 'Modo consulta: inicia el proceso de actualización de inventario para habilitar la edición.'}
+              </span>
               <span className="font-semibold text-stone-700">{products.length} producto(s)</span>
             </div>
             <div className="overflow-x-auto">
@@ -602,18 +641,29 @@ export default function ProductsInventoryPage() {
                   ) : (
                     products.map((p) => {
                       const activeOffer = getDisplayOfferForProduct(p, activeOffers);
+                      const isEditable = Boolean(activeSession);
                       return (
                         <tr
                           id={`inv-row-${p.id}`}
                           key={p.id}
-                          onClick={() => openAdjustModal(p)}
-                          title="Clic para actualizar stock y precios"
-                          className={`cursor-pointer transition ${
+                          onClick={() => {
+                            if (isEditable) openAdjustModal(p);
+                          }}
+                          title={
+                            isEditable
+                              ? 'Clic para actualizar stock y precios'
+                              : 'Inicia la actualización de inventario para editar'
+                          }
+                          className={`transition ${isEditable ? 'cursor-pointer' : 'cursor-default'} ${
                             highlightedId === p.id
                               ? 'bg-[#FEF5DA] ring-2 ring-inset ring-[#E5A93C]'
                               : p.is_low_stock
-                              ? 'bg-amber-50/40 hover:bg-[#FEF5DA]/75'
-                              : 'hover:bg-[#FEF8E7]'
+                              ? isEditable
+                                ? 'bg-amber-50/40 hover:bg-[#FEF5DA]/75'
+                                : 'bg-amber-50/40'
+                              : isEditable
+                              ? 'hover:bg-[#FEF8E7]'
+                              : ''
                           }`}
                         >
                           <td className="px-4 py-3">
@@ -690,24 +740,43 @@ export default function ProductsInventoryPage() {
                           <td className="px-4 py-3 text-stone-600 text-xs">{p.supplier_name || '—'}</td>
                           <td className="px-4 py-3 text-right whitespace-nowrap space-x-1.5" onClick={(e) => e.stopPropagation()}>
                             <button
-                              onClick={() => openAdjustModal(p)}
-                              title="Actualizar stock y precios"
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0A0A0A] hover:bg-[#242320] text-[#F5C84C] text-xs font-bold shadow-2xs transition cursor-pointer"
+                              disabled={!isEditable}
+                              onClick={() => isEditable && openAdjustModal(p)}
+                              title={
+                                isEditable
+                                  ? 'Actualizar stock y precios'
+                                  : 'Inicia la actualización de inventario para editar'
+                              }
+                              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold shadow-2xs transition ${
+                                isEditable
+                                  ? 'bg-[#0A0A0A] hover:bg-[#242320] text-[#F5C84C] cursor-pointer'
+                                  : 'bg-stone-100 text-stone-400 cursor-not-allowed'
+                              }`}
                             >
-                              <ArrowUpDown className="w-3.5 h-3.5" />
+                              {isEditable ? <ArrowUpDown className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
                               <span>Stock / Precios</span>
                             </button>
                             <button
-                              onClick={() => openEditModal(p)}
-                              title="Editar producto"
-                              className="p-2 rounded-xl text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 cursor-pointer"
+                              disabled={!isEditable}
+                              onClick={() => isEditable && openEditModal(p)}
+                              title={isEditable ? 'Editar producto' : 'Bloqueado hasta iniciar actualización'}
+                              className={`p-2 rounded-xl transition ${
+                                isEditable
+                                  ? 'text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 cursor-pointer'
+                                  : 'text-stone-300 cursor-not-allowed'
+                              }`}
                             >
                               <Edit3 className="w-4 h-4" />
                             </button>
                             <button
-                              onClick={() => handleDeleteProduct(p)}
-                              title="Desactivar"
-                              className="p-2 rounded-xl text-stone-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                              disabled={!isEditable}
+                              onClick={() => isEditable && handleDeleteProduct(p)}
+                              title={isEditable ? 'Desactivar' : 'Bloqueado hasta iniciar actualización'}
+                              className={`p-2 rounded-xl transition ${
+                                isEditable
+                                  ? 'text-stone-400 hover:bg-red-50 hover:text-red-600 cursor-pointer'
+                                  : 'text-stone-300 cursor-not-allowed'
+                              }`}
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>

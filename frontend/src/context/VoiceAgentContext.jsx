@@ -512,18 +512,18 @@ export function VoiceAgentProvider({ children }) {
         return;
       }
 
-      if (/\b(?:cerrar|salir\s+de|terminar|finalizar)\s+(?:el\s+)?inventario\b/.test(cmd)) {
+      if (/\b(?:finalizar|terminar|concluir|cerrar|salir\s+de)\s+(?:el\s+|la\s+)?(?:actualizacion\s+de\s+)?inventario\b/.test(cmd)) {
         updateExpecting(null);
         updateDraft(null);
         updateMode('pos');
         invBridgeRef.current?.clearFilter?.();
 
-        // Check if there's an open inventory update session -> finish it, create pending payable, and read summary!
+        // Check if there's an open inventory update session -> finish it, lock editing, create pending payable, and read summary!
         try {
           const { data: activeRes } = await api.get('/inventory-sessions/active');
           if (activeRes?.session) {
             const { data: summary } = await api.post(`/inventory-sessions/${activeRes.session.id}/finish`, {
-              notes: 'Cerrado por voz (Suprema)',
+              notes: 'Finalizado por voz (Suprema)',
             });
             invBridgeRef.current?.showSessionSummary?.(summary);
             const cnt = summary.items?.length || 0;
@@ -533,9 +533,9 @@ export function VoiceAgentProvider({ children }) {
                 ? ` Se registró cuenta pendiente de pago folio ${summary.payables.map((p) => p.folio).join(', ')}.`
                 : '';
             finalizeCommand(
-              `Actualización de inventario ${summary.session.folio} finalizada. Se agregaron ${cnt} ${
+              `Proceso de inventario ${summary.session.folio} finalizado. Se agregaron ${cnt} ${
                 cnt === 1 ? 'producto' : 'productos'
-              } por un total de ${speakableMoney(totalCost)}.${payablesTxt}`
+              } por un total de ${speakableMoney(totalCost)}.${payablesTxt} Edición bloqueada nuevamente.`
             );
             return;
           }
@@ -543,7 +543,7 @@ export function VoiceAgentProvider({ children }) {
           // fallback if session finish fails
         }
 
-        finalizeCommand('Sesión de inventario cerrada.');
+        finalizeCommand('No había una actualización de inventario abierta. Sesión cerrada.');
         return;
       }
 
@@ -820,7 +820,11 @@ export function VoiceAgentProvider({ children }) {
       // 4. STANDARD COMMANDS (Work from 'active', 'armed', OR directly with wake word from 'standby'!)
 
       // --- INVENTORY COMMANDS ---
-      if (/\b(?:actualizar\s+inventario|iniciar\s+(?:actualizacion\s+de\s+)?inventario|modificar\s+inventario|capturar\s+inventario)\b/.test(cmd)) {
+      if (
+        /\b(?:iniciar|empezar|comenzar|arrancar|actualizar|modificar|capturar)\s+(?:el\s+|la\s+)?(?:proceso\s+de\s+)?(?:actualizacion\s+de\s+)?inventario\b/.test(
+          cmd
+        )
+      ) {
         updateMode('inventory');
         if (locationRef.current !== '/productos') navigate('/productos');
         await refreshCatalogCache();
@@ -833,14 +837,16 @@ export function VoiceAgentProvider({ children }) {
             notes: 'Iniciada por voz (Suprema)',
           });
           if (ses?.session?.folio) {
-            folioMsg = ` Sesión ${ses.session.folio} iniciada.`;
+            folioMsg = ses.already_open
+              ? ` La sesión ${ses.session.folio} ya está abierta.`
+              : ` Sesión ${ses.session.folio} iniciada y edición habilitada.`;
           }
           invBridgeRef.current?.reloadSession?.();
         } catch {
           // continue gracefully
         }
 
-        finalizeCommand(`Listo para actualizar inventario.${folioMsg} ¿Qué producto deseas actualizar?`, {
+        finalizeCommand(`Proceso de actualización de inventario activo.${folioMsg} ¿Qué producto deseas actualizar?`, {
           keepActiveSession: true,
         });
         return;
@@ -906,6 +912,19 @@ export function VoiceAgentProvider({ children }) {
         /\b(?:producto|actualizar)\b/.test(cmd)
       ) {
         if (locationRef.current !== '/productos') navigate('/productos');
+        // Require an open inventory session before allowing edits!
+        try {
+          const { data: activeRes } = await api.get('/inventory-sessions/active');
+          if (!activeRes?.session) {
+            finalizeCommand(
+              'La edición de inventario está bloqueada. Primero di Suprema iniciar inventario para habilitar cambios.'
+            );
+            return;
+          }
+        } catch {
+          // continue if offline check fails
+        }
+
         const match = findBestMatch(cmd, getProductsList());
         if (!match) {
           updateExpecting('inv_product');

@@ -42,16 +42,15 @@ const POS_GUIDE = [
 ];
 
 const INV_GUIDE = [
-  { cmd: 'Suprema activar inventario', desc: 'Abre la pantalla de Inventario en modo voz' },
-  { cmd: 'Suprema actualizar inventario', desc: 'Inicia captura guiada paso a paso' },
+  { cmd: 'Suprema iniciar inventario', desc: 'Inicia el proceso, registra hora de inicio y habilita la edición' },
   { cmd: 'Suprema producto [nombre]', desc: 'Selecciona un producto y lee su stock y precio' },
   { cmd: '[N] kilos / merma [N] kilos / fijar stock [N]', desc: 'Registra entrada, salida, merma o stock exacto' },
   { cmd: 'Precio [monto] / precio costo [monto]', desc: 'Actualiza precio de venta o costo del producto' },
   { cmd: 'Precio mayoreo [monto] / costo mayoreo [monto]', desc: 'Actualiza el precio o costo de mayoreo' },
   { cmd: 'Guardar / Aplicar', desc: 'Guarda cambios en PostgreSQL y espera el siguiente producto' },
-  { cmd: 'Suprema consultar [producto]', desc: 'Lee stock disponible y precio actual' },
+  { cmd: 'Suprema finalizar inventario', desc: 'Registra hora de fin, genera el resumen, crea la cuenta por pagar y bloquea edición' },
+  { cmd: 'Suprema consultar [producto]', desc: 'Lee stock disponible y precio actual (funciona incluso bloqueado)' },
   { cmd: 'Suprema alertas', desc: 'Lee los productos con falta de stock y filtra la tabla' },
-  { cmd: 'Suprema cerrar inventario', desc: 'Cierra la sesión guiada de inventario' },
 ];
 
 export default function SupremaVoiceDock() {
@@ -497,9 +496,9 @@ export default function SupremaVoiceDock() {
                         'Suprema',
                         'Torito agregar arrachera dos kilos y medio',
                         'Suprema total',
-                        'Suprema pago con 1000',
+                        'Suprema iniciar inventario',
+                        'Suprema finalizar inventario',
                         'Suprema ofertas',
-                        'Suprema activar inventario',
                         'Suprema alertas',
                       ].map((sample) => (
                         <button
