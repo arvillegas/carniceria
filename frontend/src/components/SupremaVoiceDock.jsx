@@ -46,7 +46,7 @@ const INV_GUIDE = [
   { cmd: 'Suprema producto [nombre]', desc: 'Selecciona un producto y lee su stock y precio' },
   { cmd: '[N] kilos / merma [N] kilos / fijar stock [N]', desc: 'Registra entrada, salida, merma o stock exacto' },
   { cmd: 'Precio [monto] / precio costo [monto]', desc: 'Actualiza precio de venta o costo del producto' },
-  { cmd: 'Precio mayoreo [monto] / costo mayoreo [monto]', desc: 'Actualiza el precio o costo de mayoreo' },
+  { cmd: 'Precio mayoreo [monto]', desc: 'Actualiza el precio de venta mayoreo' },
   { cmd: 'Guardar / Aplicar', desc: 'Guarda cambios en PostgreSQL y espera el siguiente producto' },
   { cmd: 'Suprema finalizar inventario', desc: 'Registra hora de fin, genera el resumen, crea la cuenta por pagar y bloquea edición' },
   { cmd: 'Suprema consultar [producto]', desc: 'Lee stock disponible y precio actual (funciona incluso bloqueado)' },

@@ -617,7 +617,7 @@ export default function ProductsInventoryPage() {
                   <tr>
                     <th className="text-left px-4 py-3">SKU / Producto</th>
                     <th className="text-left px-4 py-3">Grupo / Categoría</th>
-                    <th className="text-right px-4 py-3">Costo / Mayoreo</th>
+                    <th className="text-right px-4 py-3">Precio Costo</th>
                     <th className="text-right px-4 py-3">Venta Menudeo</th>
                     <th className="text-right px-4 py-3">Venta Mayoreo</th>
                     <th className="text-right px-4 py-3">Stock Actual</th>
@@ -692,11 +692,6 @@ export default function ProductsInventoryPage() {
                           </td>
                           <td className="px-4 py-3 text-right">
                             <p className="text-stone-700 font-semibold">{formatCurrency(p.cost_price)}</p>
-                            {p.wholesale_cost !== null && (
-                              <p className="text-[11px] text-stone-400">
-                                May: {formatCurrency(p.wholesale_cost)}
-                              </p>
-                            )}
                           </td>
                           <td className="px-4 py-3 text-right">
                             <p className="font-bold text-stone-900">
@@ -1268,21 +1263,9 @@ export default function ProductsInventoryPage() {
 
             <div className="sm:col-span-2 p-3.5 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
               <p className="text-xs font-extrabold text-stone-700 uppercase tracking-wide">
-                Costos y Precios de Mayoreo
+                Precio de Venta Mayoreo
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">Costo Mayoreo ($)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={form.wholesale_cost}
-                    onChange={(e) => setForm({ ...form, wholesale_cost: e.target.value })}
-                    placeholder="Opcional"
-                    className="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm"
-                  />
-                </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-stone-600 mb-1">Precio Venta Mayoreo ($)</label>
                   <input
@@ -1296,7 +1279,9 @@ export default function ProductsInventoryPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">Mín. Mayoreo ({form.unit})</label>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Cantidad Mín. Mayoreo ({form.unit})
+                  </label>
                   <input
                     type="number"
                     step="0.01"
@@ -1414,18 +1399,25 @@ export default function ProductsInventoryPage() {
           </div>
 
           <div className="p-4 rounded-2xl bg-stone-50 border border-stone-200 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <p className="text-xs font-extrabold text-stone-800 uppercase tracking-wide">
-                Precios (Menudeo y Mayoreo)
+                Precio Costo y Precios de Venta
               </p>
-              {calcMargin(adjustForm.cost_price, adjustForm.sale_price) && (
-                <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-lg">
-                  Margen: {calcMargin(adjustForm.cost_price, adjustForm.sale_price)}%
-                </span>
-              )}
+              <div className="flex items-center gap-1.5">
+                {calcMargin(adjustForm.cost_price, adjustForm.sale_price) && (
+                  <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-lg">
+                    Margen: {calcMargin(adjustForm.cost_price, adjustForm.sale_price)}%
+                  </span>
+                )}
+                {adjustForm.wholesale_price && calcMargin(adjustForm.cost_price, adjustForm.wholesale_price) && (
+                  <span className="text-[11px] font-bold text-[#87520E] bg-[#FEF5DA] px-2 py-0.5 rounded-lg">
+                    Mayoreo: {calcMargin(adjustForm.cost_price, adjustForm.wholesale_price)}%
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-stone-700 mb-1">Precio Costo ($)</label>
                 <input
@@ -1439,7 +1431,7 @@ export default function ProductsInventoryPage() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Precio Venta ($)</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Precio Venta Menudeo ($)</label>
                 <input
                   type="number"
                   step="0.01"
@@ -1452,21 +1444,9 @@ export default function ProductsInventoryPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3 pt-2 border-t border-stone-200">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-stone-200">
               <div>
-                <label className="block text-[11px] font-semibold text-stone-600 mb-1">Costo Mayoreo ($)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  value={adjustForm.wholesale_cost}
-                  onChange={(e) => setAdjustForm({ ...adjustForm, wholesale_cost: e.target.value })}
-                  placeholder="Opcional"
-                  className="w-full px-2.5 py-2 rounded-xl border border-stone-200 bg-white text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-stone-600 mb-1">Venta Mayoreo ($)</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Precio Venta Mayoreo ($)</label>
                 <input
                   type="number"
                   step="0.01"
@@ -1474,12 +1454,12 @@ export default function ProductsInventoryPage() {
                   value={adjustForm.wholesale_price}
                   onChange={(e) => setAdjustForm({ ...adjustForm, wholesale_price: e.target.value })}
                   placeholder="Opcional"
-                  className="w-full px-2.5 py-2 rounded-xl border border-stone-200 bg-white text-sm"
+                  className="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm font-semibold"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-semibold text-stone-600 mb-1">
-                  Mín. ({adjustModalProduct?.unit})
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Cantidad Mín. Mayoreo ({adjustModalProduct?.unit})
                 </label>
                 <input
                   type="number"
@@ -1487,7 +1467,7 @@ export default function ProductsInventoryPage() {
                   min="0.5"
                   value={adjustForm.wholesale_min_qty}
                   onChange={(e) => setAdjustForm({ ...adjustForm, wholesale_min_qty: e.target.value })}
-                  className="w-full px-2.5 py-2 rounded-xl border border-stone-200 bg-white text-sm"
+                  className="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm"
                 />
               </div>
             </div>
