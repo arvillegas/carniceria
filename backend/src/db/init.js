@@ -304,6 +304,36 @@ CREATE TABLE IF NOT EXISTS offers (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS inventory_sessions (
+  id SERIAL PRIMARY KEY,
+  folio VARCHAR(40) UNIQUE NOT NULL,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'abierta' CHECK (status IN ('abierta', 'cerrada', 'cancelada')),
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ended_at TIMESTAMPTZ,
+  total_items INTEGER NOT NULL DEFAULT 0,
+  total_quantity NUMERIC(12,3) NOT NULL DEFAULT 0,
+  total_cost NUMERIC(12,2) NOT NULL DEFAULT 0,
+  payable_folios TEXT,
+  notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS inventory_session_items (
+  id SERIAL PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES inventory_sessions(id) ON DELETE CASCADE,
+  product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+  product_name VARCHAR(150) NOT NULL,
+  sku VARCHAR(40),
+  unit VARCHAR(20) NOT NULL DEFAULT 'kg',
+  movement_type VARCHAR(20) NOT NULL DEFAULT 'entrada',
+  quantity NUMERIC(12,3) NOT NULL,
+  unit_cost NUMERIC(10,2) NOT NULL DEFAULT 0,
+  subtotal NUMERIC(12,2) NOT NULL DEFAULT 0,
+  supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Idempotent column upgrades for existing databases
 ALTER TABLE products ADD COLUMN IF NOT EXISTS wholesale_cost NUMERIC(10,2);
 ALTER TABLE products ADD COLUMN IF NOT EXISTS wholesale_price NUMERIC(10,2);
@@ -312,6 +342,9 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS wholesale_min_qty NUMERIC(12,3) NO
 ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS pricing_tier VARCHAR(30) DEFAULT 'regular';
 ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS offer_name VARCHAR(150);
 ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS original_price NUMERIC(10,2);
+
+ALTER TABLE inventory_movements ADD COLUMN IF NOT EXISTS session_id INTEGER REFERENCES inventory_sessions(id) ON DELETE SET NULL;
+ALTER TABLE supplier_purchases ADD COLUMN IF NOT EXISTS inventory_session_id INTEGER REFERENCES inventory_sessions(id) ON DELETE SET NULL;
 
 CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(sale_date);
 CREATE INDEX IF NOT EXISTS idx_sales_status ON sales(status);
@@ -322,6 +355,8 @@ CREATE INDEX IF NOT EXISTS idx_products_stock ON products(stock, min_stock);
 CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
 CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date);
 CREATE INDEX IF NOT EXISTS idx_offers_active_dates ON offers(active, start_date, end_date);
+CREATE INDEX IF NOT EXISTS idx_inv_sessions_status ON inventory_sessions(status);
+CREATE INDEX IF NOT EXISTS idx_inv_session_items_session ON inventory_session_items(session_id);
 `;
 
 async function seedData(pool) {

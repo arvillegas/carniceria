@@ -240,6 +240,7 @@ router.post('/:id/adjust-stock', async (req, res, next) => {
       wholesale_cost,
       wholesale_price,
       wholesale_min_qty,
+      session_id = null,
     } = req.body;
 
     const allowedMovements = ['entrada', 'salida', 'ajuste', 'merma', 'solo_precio'];
@@ -317,10 +318,25 @@ router.post('/:id/adjust-stock', async (req, res, next) => {
       notes?.trim() || (movement_type === 'solo_precio' ? 'Actualización de precios' : 'Ajuste manual de inventario');
     const finalNote = priceChanges.length > 0 ? `${baseNote} (${priceChanges.join(', ')})` : baseNote;
 
+    // Check if an inventory update session is currently open (either explicit session_id or latest open)
+    let activeSession = null;
+    if (session_id) {
+      const sRes = await client.query(
+        "SELECT id, supplier_id FROM inventory_sessions WHERE id = $1 AND status = 'abierta'",
+        [session_id]
+      );
+      if (sRes.rowCount > 0) activeSession = sRes.rows[0];
+    } else {
+      const sRes = await client.query(
+        "SELECT id, supplier_id FROM inventory_sessions WHERE status = 'abierta' ORDER BY started_at DESC LIMIT 1"
+      );
+      if (sRes.rowCount > 0) activeSession = sRes.rows[0];
+    }
+
     const dbMovType = movement_type === 'solo_precio' ? 'ajuste' : movement_type;
     const movRes = await client.query(
-      `INSERT INTO inventory_movements (product_id, movement_type, quantity, previous_stock, new_stock, reference_type, notes, user_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      `INSERT INTO inventory_movements (product_id, movement_type, quantity, previous_stock, new_stock, reference_type, notes, user_id, session_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
       [
         id,
         dbMovType,
@@ -330,14 +346,61 @@ router.post('/:id/adjust-stock', async (req, res, next) => {
         movement_type === 'solo_precio' ? 'actualizacion_precios' : 'ajuste_manual',
         finalNote,
         req.user.id,
+        activeSession ? activeSession.id : null,
       ]
     );
+
+    // If an inventory session is open and stock was added (entrada or positive ajuste), record it in the session summary!
+    let recordedInSession = false;
+    if (activeSession) {
+      const addedQty =
+        movement_type === 'entrada'
+          ? qty
+          : movement_type === 'ajuste' && newStock > prevStock
+          ? Number((newStock - prevStock).toFixed(3))
+          : 0;
+
+      if (addedQty > 0) {
+        const lineSub = Number((addedQty * nextCost).toFixed(2));
+        const itemSupplierId = activeSession.supplier_id || prod.supplier_id || null;
+
+        await client.query(
+          `INSERT INTO inventory_session_items
+             (session_id, product_id, product_name, sku, unit, movement_type, quantity, unit_cost, subtotal, supplier_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            activeSession.id,
+            prod.id,
+            prod.name,
+            prod.sku,
+            prod.unit,
+            movement_type,
+            addedQty,
+            nextCost,
+            lineSub,
+            itemSupplierId,
+          ]
+        );
+
+        await client.query(
+          `UPDATE inventory_sessions
+           SET total_items = total_items + 1,
+               total_quantity = total_quantity + $1,
+               total_cost = total_cost + $2
+           WHERE id = $3`,
+          [addedQty, lineSub, activeSession.id]
+        );
+        recordedInSession = true;
+      }
+    }
 
     await client.query('COMMIT');
     res.json({
       product_id: Number(id),
       previous_stock: prevStock,
       new_stock: newStock,
+      recorded_in_session: recordedInSession,
+      session_id: activeSession ? activeSession.id : null,
       product: formatProduct(updatedRes.rows[0]),
       movement: movRes.rows[0],
     });

@@ -512,11 +512,37 @@ export function VoiceAgentProvider({ children }) {
         return;
       }
 
-      if (/\b(?:cerrar|salir\s+de|terminar)\s+(?:el\s+)?inventario\b/.test(cmd)) {
+      if (/\b(?:cerrar|salir\s+de|terminar|finalizar)\s+(?:el\s+)?inventario\b/.test(cmd)) {
         updateExpecting(null);
         updateDraft(null);
         updateMode('pos');
         invBridgeRef.current?.clearFilter?.();
+
+        // Check if there's an open inventory update session -> finish it, create pending payable, and read summary!
+        try {
+          const { data: activeRes } = await api.get('/inventory-sessions/active');
+          if (activeRes?.session) {
+            const { data: summary } = await api.post(`/inventory-sessions/${activeRes.session.id}/finish`, {
+              notes: 'Cerrado por voz (Suprema)',
+            });
+            invBridgeRef.current?.showSessionSummary?.(summary);
+            const cnt = summary.items?.length || 0;
+            const totalCost = summary.session?.total_cost || 0;
+            const payablesTxt =
+              summary.payables?.length > 0
+                ? ` Se registró cuenta pendiente de pago folio ${summary.payables.map((p) => p.folio).join(', ')}.`
+                : '';
+            finalizeCommand(
+              `Actualización de inventario ${summary.session.folio} finalizada. Se agregaron ${cnt} ${
+                cnt === 1 ? 'producto' : 'productos'
+              } por un total de ${speakableMoney(totalCost)}.${payablesTxt}`
+            );
+            return;
+          }
+        } catch {
+          // fallback if session finish fails
+        }
+
         finalizeCommand('Sesión de inventario cerrada.');
         return;
       }
@@ -794,13 +820,27 @@ export function VoiceAgentProvider({ children }) {
       // 4. STANDARD COMMANDS (Work from 'active', 'armed', OR directly with wake word from 'standby'!)
 
       // --- INVENTORY COMMANDS ---
-      if (/\b(?:actualizar\s+inventario|modificar\s+inventario|capturar\s+inventario)\b/.test(cmd)) {
+      if (/\b(?:actualizar\s+inventario|iniciar\s+(?:actualizacion\s+de\s+)?inventario|modificar\s+inventario|capturar\s+inventario)\b/.test(cmd)) {
         updateMode('inventory');
         if (locationRef.current !== '/productos') navigate('/productos');
         await refreshCatalogCache();
         updateDraft(null);
         updateExpecting('inv_product');
-        finalizeCommand('Listo para actualizar inventario. ¿Qué producto deseas actualizar?', {
+
+        let folioMsg = '';
+        try {
+          const { data: ses } = await api.post('/inventory-sessions/start', {
+            notes: 'Iniciada por voz (Suprema)',
+          });
+          if (ses?.session?.folio) {
+            folioMsg = ` Sesión ${ses.session.folio} iniciada.`;
+          }
+          invBridgeRef.current?.reloadSession?.();
+        } catch {
+          // continue gracefully
+        }
+
+        finalizeCommand(`Listo para actualizar inventario.${folioMsg} ¿Qué producto deseas actualizar?`, {
           keepActiveSession: true,
         });
         return;

@@ -10,6 +10,13 @@ import {
   History,
   Trash2,
   Tag,
+  Play,
+  CheckSquare,
+  ClipboardList,
+  Printer,
+  CreditCard,
+  Clock,
+  XCircle,
 } from 'lucide-react';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
@@ -34,12 +41,21 @@ const EMPTY_PRODUCT = {
   supplier_id: '',
 };
 
+function formatDuration(startStr, endStr) {
+  if (!startStr || !endStr) return '—';
+  const secs = Math.max(0, Math.round((new Date(endStr) - new Date(startStr)) / 1000));
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  if (mins === 0) return `${rem} seg`;
+  return `${mins} min ${rem} seg`;
+}
+
 export default function ProductsInventoryPage() {
   const { refreshAlerts } = useAuth();
   const { registerInventoryBridge } = useVoiceAgent();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState('catalog'); // 'catalog' | 'movements'
+  const [activeTab, setActiveTab] = useState('catalog'); // 'catalog' | 'movements' | 'sessions'
   const [products, setProducts] = useState([]);
   const [activeOffers, setActiveOffers] = useState([]);
   const [highlightedId, setHighlightedId] = useState(null);
@@ -47,12 +63,22 @@ export default function ProductsInventoryPage() {
   productsRef.current = products;
   const [suppliers, setSuppliers] = useState([]);
   const [movements, setMovements] = useState([]);
+  const [sessionsHistory, setSessionsHistory] = useState([]);
   const [search, setSearch] = useState('');
   const [groupFilter, setGroupFilter] = useState('Todos');
   const [onlyLowStock, setOnlyLowStock] = useState(searchParams.get('low_stock') === 'true');
   const [loading, setLoading] = useState(true);
 
-  // Modals
+  // Active Inventory Update Session state
+  const [activeSession, setActiveSession] = useState(null);
+  const [activeSessionItems, setActiveSessionItems] = useState([]);
+  const [startSessionModalOpen, setStartSessionModalOpen] = useState(false);
+  const [startSessionForm, setStartSessionForm] = useState({ supplier_id: '', notes: '' });
+  const [finishSessionModalOpen, setFinishSessionModalOpen] = useState(false);
+  const [finishSessionForm, setFinishSessionForm] = useState({ supplier_id: '', invoice_number: '', notes: '' });
+  const [summaryData, setSummaryData] = useState(null); // { session, items, payables }
+
+  // Product & Stock Modals
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
   const [form, setForm] = useState(EMPTY_PRODUCT);
@@ -70,6 +96,25 @@ export default function ProductsInventoryPage() {
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+
+  const fetchActiveSession = async () => {
+    try {
+      const { data } = await api.get('/inventory-sessions/active');
+      setActiveSession(data.session || null);
+      setActiveSessionItems(data.items || []);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const fetchSessionsHistory = async () => {
+    try {
+      const { data } = await api.get('/inventory-sessions');
+      setSessionsHistory(data);
+    } catch (err) {
+      console.error(err);
+    }
+  };
 
   const fetchProducts = async () => {
     setLoading(true);
@@ -105,10 +150,12 @@ export default function ProductsInventoryPage() {
 
   useEffect(() => {
     fetchProducts();
+    fetchActiveSession();
   }, [groupFilter, onlyLowStock]);
 
   useEffect(() => {
     if (activeTab === 'movements') fetchMovements();
+    if (activeTab === 'sessions') fetchSessionsHistory();
   }, [activeTab]);
 
   useEffect(() => {
@@ -120,7 +167,15 @@ export default function ProductsInventoryPage() {
   useEffect(() => {
     return registerInventoryBridge({
       getProducts: () => productsRef.current,
-      reload: () => fetchProducts(),
+      reload: async () => {
+        await Promise.all([fetchProducts(), fetchActiveSession()]);
+      },
+      reloadSession: () => fetchActiveSession(),
+      showSessionSummary: (data) => {
+        setSummaryData(data);
+        fetchActiveSession();
+        fetchSessionsHistory();
+      },
       highlightProduct: (productId) => {
         setActiveTab('catalog');
         setHighlightedId(productId);
@@ -143,6 +198,86 @@ export default function ProductsInventoryPage() {
 
   const lowStockCount = products.filter((p) => p.is_low_stock).length;
 
+  // --- Inventory Session Actions ---
+  const handleStartSession = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const { data } = await api.post('/inventory-sessions/start', {
+        supplier_id: startSessionForm.supplier_id || null,
+        notes: startSessionForm.notes,
+      });
+      setActiveSession(data.session);
+      setActiveSessionItems(data.items || []);
+      setStartSessionModalOpen(false);
+      setStartSessionForm({ supplier_id: '', notes: '' });
+    } catch (err) {
+      alert(err.response?.data?.error || 'Error al iniciar actualización de inventario');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openFinishModal = () => {
+    setFinishSessionForm({
+      supplier_id: activeSession?.supplier_id ? String(activeSession.supplier_id) : '',
+      invoice_number: '',
+      notes: '',
+    });
+    setFinishSessionModalOpen(true);
+  };
+
+  const handleFinishSession = async (e) => {
+    e.preventDefault();
+    if (!activeSession) return;
+    setSaving(true);
+    try {
+      const { data } = await api.post(`/inventory-sessions/${activeSession.id}/finish`, {
+        supplier_id: finishSessionForm.supplier_id || null,
+        invoice_number: finishSessionForm.invoice_number,
+        notes: finishSessionForm.notes,
+      });
+      setFinishSessionModalOpen(false);
+      setActiveSession(null);
+      setActiveSessionItems([]);
+      setSummaryData(data);
+      fetchSessionsHistory();
+    } catch (err) {
+      alert(err.response?.data?.error || 'Error al finalizar la sesión');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCancelSession = async () => {
+    if (!activeSession) return;
+    if (
+      !window.confirm(
+        `¿Cerrar la sesión ${activeSession.folio} sin generar cuenta pendiente de pago? (El stock ya ajustado se mantendrá).`
+      )
+    ) {
+      return;
+    }
+    try {
+      await api.post(`/inventory-sessions/${activeSession.id}/cancel`);
+      setActiveSession(null);
+      setActiveSessionItems([]);
+      fetchSessionsHistory();
+    } catch (err) {
+      alert(err.response?.data?.error || 'Error al cancelar sesión');
+    }
+  };
+
+  const handleOpenPastSummary = async (sessionId) => {
+    try {
+      const { data } = await api.get(`/inventory-sessions/${sessionId}`);
+      setSummaryData(data);
+    } catch (err) {
+      alert(err.response?.data?.error || 'No se pudo cargar el resumen');
+    }
+  };
+
+  // --- Product & Stock Actions ---
   const openCreateModal = () => {
     setEditingProduct(null);
     setForm(EMPTY_PRODUCT);
@@ -220,9 +355,12 @@ export default function ProductsInventoryPage() {
     setSaving(true);
     setError('');
     try {
-      await api.post(`/products/${adjustModalProduct.id}/adjust-stock`, adjustForm);
+      await api.post(`/products/${adjustModalProduct.id}/adjust-stock`, {
+        ...adjustForm,
+        session_id: activeSession ? activeSession.id : null,
+      });
       setAdjustModalProduct(null);
-      await Promise.all([fetchProducts(), refreshAlerts()]);
+      await Promise.all([fetchProducts(), fetchActiveSession(), refreshAlerts()]);
       if (activeTab === 'movements') fetchMovements();
     } catch (err) {
       setError(err.response?.data?.error || 'Error al actualizar stock y precios');
@@ -247,18 +385,18 @@ export default function ProductsInventoryPage() {
   return (
     <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-extrabold text-stone-900 tracking-tight">Productos e Inventario</h1>
           <p className="text-sm text-stone-500">
-            Catálogo de Carne y Extras, costos/precios de menudeo y mayoreo, ofertas activas y alertas de stock.
+            Catálogo de Carne y Extras, costos/precios de menudeo y mayoreo, recepción con cuenta por pagar y alertas.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex bg-white p-1 rounded-xl border border-stone-200">
             <button
               onClick={() => setActiveTab('catalog')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold cursor-pointer ${
                 activeTab === 'catalog' ? 'bg-stone-900 text-white' : 'text-stone-600'
               }`}
             >
@@ -266,8 +404,17 @@ export default function ProductsInventoryPage() {
               <span>Catálogo</span>
             </button>
             <button
+              onClick={() => setActiveTab('sessions')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold cursor-pointer ${
+                activeTab === 'sessions' ? 'bg-stone-900 text-white' : 'text-stone-600'
+              }`}
+            >
+              <ClipboardList className="w-4 h-4" />
+              <span>Recepciones</span>
+            </button>
+            <button
               onClick={() => setActiveTab('movements')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold cursor-pointer ${
                 activeTab === 'movements' ? 'bg-stone-900 text-white' : 'text-stone-600'
               }`}
             >
@@ -275,22 +422,103 @@ export default function ProductsInventoryPage() {
               <span>Movimientos</span>
             </button>
           </div>
+
+          {!activeSession && (
+            <button
+              onClick={() => setStartSessionModalOpen(true)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#F5C84C] via-[#E5A93C] to-[#C8841E] hover:from-[#FDE073] hover:to-[#E5A93C] text-[#080808] text-xs sm:text-sm font-black shadow-sm cursor-pointer"
+            >
+              <Play className="w-4 h-4 fill-current" />
+              <span>Iniciar Actualización</span>
+            </button>
+          )}
+
           <button
             onClick={() => navigate('/ofertas')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-stone-900 hover:bg-stone-800 text-[#F5C84C] text-sm font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-stone-900 hover:bg-stone-800 text-[#F5C84C] text-xs sm:text-sm font-semibold cursor-pointer"
           >
             <Tag className="w-4 h-4" />
             <span>Ofertas ({activeOffers.length})</span>
           </button>
+
           <button
             onClick={openCreateModal}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-sm font-semibold shadow-xs cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs sm:text-sm font-semibold shadow-xs cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Nuevo Producto</span>
           </button>
         </div>
       </div>
+
+      {/* LIVE ACTIVE INVENTORY UPDATE SESSION BANNER */}
+      {activeSession && (
+        <div className="bg-[#0A0A0A] text-white rounded-2xl border-2 border-[#E5A93C] p-4 sm:p-5 shadow-xl space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#E5A93C] text-[#080808] text-xs font-black uppercase">
+                  <Clock className="w-3.5 h-3.5" />
+                  Actualización Activa · {activeSession.folio}
+                </span>
+                <span className="text-xs text-stone-300">
+                  Inicio: <strong>{formatDateTime(activeSession.started_at)}</strong>
+                </span>
+                {activeSession.supplier_name && (
+                  <span className="text-xs text-[#FDE073] font-semibold">
+                    · Proveedor: {activeSession.supplier_name}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-stone-400">
+                Cada entrada de inventario que registres (con clic en la fila o con Suprema Voz) se acumulará aquí para generar tu resumen y cuenta pendiente de pago al finalizar.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="bg-white/8 border border-stone-700 rounded-xl px-3.5 py-2 text-right">
+                <span className="block text-[10px] uppercase text-stone-400 font-bold">
+                  {activeSession.total_items} registro(s) · {formatNumber(activeSession.total_quantity)} uds
+                </span>
+                <span className="text-lg font-black text-[#FDE073]">
+                  {formatCurrency(activeSession.total_cost)}
+                </span>
+              </div>
+
+              <button
+                onClick={openFinishModal}
+                className="inline-flex items-center gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-[#F5C84C] via-[#E5A93C] to-[#C8841E] hover:from-[#FDE073] hover:to-[#E5A93C] text-[#080808] text-xs sm:text-sm font-black shadow-md cursor-pointer"
+              >
+                <CheckSquare className="w-4 h-4 stroke-[2.5]" />
+                <span>Finalizar y Generar Cuenta por Pagar</span>
+              </button>
+
+              <button
+                onClick={handleCancelSession}
+                title="Cancelar sesión sin generar cuenta"
+                className="p-2.5 rounded-xl bg-white/10 hover:bg-red-500/20 text-stone-300 hover:text-red-300 transition cursor-pointer"
+              >
+                <XCircle className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {activeSessionItems.length > 0 && (
+            <div className="pt-2 border-t border-stone-800 flex flex-wrap gap-2">
+              {activeSessionItems.map((it) => (
+                <span
+                  key={it.id}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/8 border border-stone-700 text-xs text-stone-200"
+                >
+                  <strong className="text-[#F5C84C]">+{formatNumber(it.quantity)} {it.unit}</strong>
+                  <span>{it.product_name}</span>
+                  <span className="text-stone-400">({formatCurrency(it.subtotal)})</span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {activeTab === 'catalog' ? (
         <>
@@ -493,6 +721,78 @@ export default function ProductsInventoryPage() {
             </div>
           </div>
         </>
+      ) : activeTab === 'sessions' ? (
+        /* Inventory Sessions / Receptions History Tab */
+        <div className="bg-white rounded-2xl border border-stone-200 shadow-2xs overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-stone-50 text-stone-500 text-xs uppercase">
+                <tr>
+                  <th className="text-left px-4 py-3">Folio</th>
+                  <th className="text-left px-4 py-3">Inicio → Fin</th>
+                  <th className="text-left px-4 py-3">Responsable</th>
+                  <th className="text-right px-4 py-3">Registros / Cant.</th>
+                  <th className="text-right px-4 py-3">Costo Total</th>
+                  <th className="text-left px-4 py-3">Cuenta(s) Pendiente(s)</th>
+                  <th className="text-center px-4 py-3">Estado</th>
+                  <th className="text-right px-4 py-3">Resumen</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {sessionsHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center text-stone-400">
+                      Aún no hay sesiones de actualización registradas. Usa «Iniciar Actualización» para empezar una.
+                    </td>
+                  </tr>
+                ) : (
+                  sessionsHistory.map((s) => (
+                    <tr key={s.id} className="hover:bg-stone-50">
+                      <td className="px-4 py-3 font-bold text-stone-900">{s.folio}</td>
+                      <td className="px-4 py-3 text-xs text-stone-600">
+                        <div>Inicio: {formatDateTime(s.started_at)}</div>
+                        <div className="text-stone-400">
+                          Fin: {s.ended_at ? `${formatDateTime(s.ended_at)} (${formatDuration(s.started_at, s.ended_at)})` : 'En curso'}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-stone-700">{s.user_name || 'Sistema'}</td>
+                      <td className="px-4 py-3 text-right text-xs">
+                        <strong>{s.total_items}</strong> movs · {formatNumber(s.total_quantity)} uds
+                      </td>
+                      <td className="px-4 py-3 text-right font-extrabold text-stone-900">
+                        {formatCurrency(s.total_cost)}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-bold text-rose-800">
+                        {s.payable_folios || '—'}
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        <span
+                          className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold uppercase ${
+                            s.status === 'cerrada'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : s.status === 'abierta'
+                              ? 'bg-[#FEF5DA] text-[#87520E]'
+                              : 'bg-stone-200 text-stone-600'
+                          }`}
+                        >
+                          {s.status}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          onClick={() => handleOpenPastSummary(s.id)}
+                          className="px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 text-[#F5C84C] text-xs font-bold cursor-pointer"
+                        >
+                          Ver Resumen
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
       ) : (
         /* Movements Tab */
         <div className="bg-white rounded-2xl border border-stone-200 shadow-2xs overflow-hidden">
@@ -542,6 +842,273 @@ export default function ProductsInventoryPage() {
           </div>
         </div>
       )}
+
+      {/* Start Inventory Update Session Modal */}
+      <Modal
+        open={startSessionModalOpen}
+        onClose={() => setStartSessionModalOpen(false)}
+        title="Iniciar Proceso de Actualización de Inventario"
+        subtitle="Se registrará la hora de inicio. Todas las entradas que agregues se acumularán para generar el resumen y cuenta por pagar al finalizar."
+        size="sm"
+      >
+        <form onSubmit={handleStartSession} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-stone-700 mb-1">
+              Proveedor (Opcional — si se omite se agrupa por proveedor de cada producto)
+            </label>
+            <select
+              value={startSessionForm.supplier_id}
+              onChange={(e) => setStartSessionForm({ ...startSessionForm, supplier_id: e.target.value })}
+              className="w-full px-3 py-2 rounded-xl border border-stone-200 text-sm bg-white"
+            >
+              <option value="">Automático (según cada producto)</option>
+              {suppliers.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-stone-700 mb-1">Notas de Recepción</label>
+            <input
+              value={startSessionForm.notes}
+              onChange={(e) => setStartSessionForm({ ...startSessionForm, notes: e.target.value })}
+              placeholder="Ej. Recepción matutina cámara fría"
+              className="w-full px-3 py-2 rounded-xl border border-stone-200 text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setStartSessionModalOpen(false)}
+              className="px-4 py-2 rounded-xl bg-stone-100 text-stone-700 text-sm font-semibold cursor-pointer"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-5 py-2 rounded-xl bg-[#0A0A0A] text-[#F5C84C] text-sm font-black cursor-pointer"
+            >
+              {saving ? 'Iniciando...' : 'Iniciar Ahora'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Finish Inventory Session Modal */}
+      <Modal
+        open={finishSessionModalOpen}
+        onClose={() => setFinishSessionModalOpen(false)}
+        title={`Finalizar Actualización · ${activeSession?.folio || ''}`}
+        subtitle={`Se registrará la hora de fin, el resumen de ${activeSession?.total_items || 0} entrada(s) y la cuenta pendiente de pago por ${formatCurrency(activeSession?.total_cost || 0)}.`}
+        size="sm"
+      >
+        <form onSubmit={handleFinishSession} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-stone-700 mb-1">
+              Asignar Cuenta Pendiente al Proveedor
+            </label>
+            <select
+              value={finishSessionForm.supplier_id}
+              onChange={(e) => setFinishSessionForm({ ...finishSessionForm, supplier_id: e.target.value })}
+              className="w-full px-3 py-2 rounded-xl border border-stone-200 text-sm bg-white"
+            >
+              <option value="">Automático (agrupar por proveedor de cada producto)</option>
+              {suppliers.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-stone-700 mb-1">No. Factura / Remisión (Opcional)</label>
+            <input
+              value={finishSessionForm.invoice_number}
+              onChange={(e) => setFinishSessionForm({ ...finishSessionForm, invoice_number: e.target.value })}
+              placeholder={activeSession?.folio || 'FAC-001'}
+              className="w-full px-3 py-2 rounded-xl border border-stone-200 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-stone-700 mb-1">Notas de Cierre</label>
+            <input
+              value={finishSessionForm.notes}
+              onChange={(e) => setFinishSessionForm({ ...finishSessionForm, notes: e.target.value })}
+              placeholder="Observaciones finales"
+              className="w-full px-3 py-2 rounded-xl border border-stone-200 text-sm"
+            />
+          </div>
+          <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200 flex items-center justify-between">
+            <span className="text-xs font-bold text-stone-600 uppercase">Total Cuenta por Pagar</span>
+            <span className="text-lg font-black text-rose-800">{formatCurrency(activeSession?.total_cost || 0)}</span>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setFinishSessionModalOpen(false)}
+              className="px-4 py-2 rounded-xl bg-stone-100 text-stone-700 text-sm font-semibold cursor-pointer"
+            >
+              Volver
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#F5C84C] to-[#C8841E] text-[#080808] text-sm font-black cursor-pointer"
+            >
+              {saving ? 'Finalizando...' : 'Finalizar y Crear Cuenta Pendiente'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* INVENTORY UPDATE SUMMARY + ACCOUNTS PAYABLE MODAL */}
+      <Modal
+        open={!!summaryData}
+        onClose={() => setSummaryData(null)}
+        title={`Resumen de Actualización de Inventario · ${summaryData?.session?.folio || ''}`}
+        subtitle="Registro de inicio, fin, productos agregados y cuenta pendiente de pago generada"
+        size="lg"
+      >
+        {summaryData && (
+          <div className="space-y-5">
+            {/* Start / End / Duration Strip */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-stone-50 p-3.5 rounded-2xl border border-stone-200 text-xs">
+              <div>
+                <span className="text-stone-400 uppercase font-bold block">Inicio del Proceso</span>
+                <strong className="text-stone-900">{formatDateTime(summaryData.session.started_at)}</strong>
+              </div>
+              <div>
+                <span className="text-stone-400 uppercase font-bold block">Fin del Proceso</span>
+                <strong className="text-stone-900">{formatDateTime(summaryData.session.ended_at)}</strong>
+              </div>
+              <div>
+                <span className="text-stone-400 uppercase font-bold block">Duración · Responsable</span>
+                <strong className="text-stone-900">
+                  {formatDuration(summaryData.session.started_at, summaryData.session.ended_at)} ·{' '}
+                  {summaryData.session.user_name || 'Usuario'}
+                </strong>
+              </div>
+            </div>
+
+            {/* Added Products Table */}
+            <div className="border border-stone-200 rounded-2xl overflow-hidden">
+              <table className="w-full text-sm">
+                <thead className="bg-stone-50 text-stone-500 text-xs uppercase">
+                  <tr>
+                    <th className="text-left px-3.5 py-2.5">Producto Agregado</th>
+                    <th className="text-left px-3.5 py-2.5">Proveedor</th>
+                    <th className="text-right px-3.5 py-2.5">Cantidad</th>
+                    <th className="text-right px-3.5 py-2.5">Costo Unit.</th>
+                    <th className="text-right px-3.5 py-2.5">Subtotal</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-100">
+                  {summaryData.items.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-6 text-center text-stone-400">
+                        No se agregaron entradas de producto durante esta sesión.
+                      </td>
+                    </tr>
+                  ) : (
+                    summaryData.items.map((it) => (
+                      <tr key={it.id}>
+                        <td className="px-3.5 py-2.5">
+                          <p className="font-bold text-stone-900">{it.product_name}</p>
+                          <p className="text-[11px] text-stone-400">{it.sku}</p>
+                        </td>
+                        <td className="px-3.5 py-2.5 text-xs text-stone-600">{it.supplier_name || 'General'}</td>
+                        <td className="px-3.5 py-2.5 text-right font-bold text-emerald-700">
+                          +{formatNumber(it.quantity)} {it.unit}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right text-stone-600">{formatCurrency(it.unit_cost)}</td>
+                        <td className="px-3.5 py-2.5 text-right font-extrabold text-stone-900">
+                          {formatCurrency(it.subtotal)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+                <tfoot className="bg-stone-950 text-white">
+                  <tr>
+                    <td colSpan={2} className="px-3.5 py-3 text-xs uppercase font-bold text-stone-400">
+                      Total Agregado ({summaryData.items.length} registros)
+                    </td>
+                    <td className="px-3.5 py-3 text-right font-bold text-[#F5C84C]">
+                      {formatNumber(summaryData.session.total_quantity)} uds
+                    </td>
+                    <td />
+                    <td className="px-3.5 py-3 text-right text-base font-black text-[#FDE073]">
+                      {formatCurrency(summaryData.session.total_cost)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            {/* Generated Pending Accounts Payable */}
+            {summaryData.payables?.length > 0 && (
+              <div className="p-4 rounded-2xl bg-[#FEF8E7] border border-[#E5A93C] space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <CreditCard className="w-5 h-5 text-[#87520E]" />
+                  <h4 className="text-sm font-black text-stone-900">
+                    Cuenta(s) Pendiente(s) de Pago Registrada(s) Automáticamente
+                  </h4>
+                </div>
+                <div className="space-y-2">
+                  {summaryData.payables.map((p) => (
+                    <div
+                      key={p.id}
+                      className="bg-white rounded-xl p-3 border border-[#E5A93C]/40 flex items-center justify-between gap-2 text-sm"
+                    >
+                      <div>
+                        <p className="font-bold text-stone-900">
+                          {p.folio} · {p.supplier_name}
+                        </p>
+                        <p className="text-xs text-stone-500">
+                          Ref: {p.invoice_number} · Estado:{' '}
+                          <span className="font-bold text-rose-700 uppercase">{p.status}</span>
+                        </p>
+                      </div>
+                      <span className="text-base font-black text-rose-800">{formatCurrency(p.total)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2 no-print">
+              <button
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 text-sm font-semibold cursor-pointer"
+              >
+                <Printer className="w-4 h-4" />
+                <span>Imprimir Resumen</span>
+              </button>
+              {summaryData.payables?.length > 0 && (
+                <button
+                  onClick={() => {
+                    setSummaryData(null);
+                    navigate('/pagos');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0A0A0A] hover:bg-[#242320] text-[#F5C84C] text-sm font-bold cursor-pointer"
+                >
+                  <CreditCard className="w-4 h-4" />
+                  <span>Ver en Cuentas por Pagar</span>
+                </button>
+              )}
+              <button
+                onClick={() => setSummaryData(null)}
+                className="px-5 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-sm font-semibold cursor-pointer"
+              >
+                Cerrar
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Create/Edit Product Modal (with Wholesale Cost & Sale Price) */}
       <Modal
@@ -607,7 +1174,6 @@ export default function ProductsInventoryPage() {
               </select>
             </div>
 
-            {/* Regular pricing */}
             <div>
               <label className="block text-xs font-semibold text-stone-700 mb-1">Precio Costo ($)</label>
               <input
@@ -631,7 +1197,6 @@ export default function ProductsInventoryPage() {
               />
             </div>
 
-            {/* Wholesale Pricing Box */}
             <div className="sm:col-span-2 p-3.5 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
               <p className="text-xs font-extrabold text-stone-700 uppercase tracking-wide">
                 Costos y Precios de Mayoreo
@@ -738,7 +1303,9 @@ export default function ProductsInventoryPage() {
         open={!!adjustModalProduct}
         onClose={() => setAdjustModalProduct(null)}
         title={`Actualizar Stock y Precios · ${adjustModalProduct?.name || ''}`}
-        subtitle={`Existencia actual: ${formatNumber(adjustModalProduct?.stock)} ${adjustModalProduct?.unit || ''}`}
+        subtitle={`Existencia actual: ${formatNumber(adjustModalProduct?.stock)} ${adjustModalProduct?.unit || ''}${
+          activeSession ? ` · Se registrará en sesión ${activeSession.folio}` : ''
+        }`}
         size="md"
       >
         <form onSubmit={handleAdjustStock} className="space-y-4">
@@ -777,7 +1344,6 @@ export default function ProductsInventoryPage() {
             )}
           </div>
 
-          {/* Editable Cost, Sale & Wholesale Prices inside Stock Update */}
           <div className="p-4 rounded-2xl bg-stone-50 border border-stone-200 space-y-3">
             <div className="flex items-center justify-between">
               <p className="text-xs font-extrabold text-stone-800 uppercase tracking-wide">
