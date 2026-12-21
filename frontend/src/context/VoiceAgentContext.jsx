@@ -79,6 +79,8 @@ export function VoiceAgentProvider({ children }) {
 
   // Utterance aggregation buffer refs
   const utteranceBufferRef = useRef('');
+  const lastInterimRef = useRef('');
+  const wakeChimedForInterimRef = useRef(false);
   const flushTimerRef = useRef(null);
 
   // 5-second armed countdown refs
@@ -254,6 +256,7 @@ export function VoiceAgentProvider({ children }) {
           if (resumeArmedAfterTtsRef.current && statusRef.current !== 'off') {
             resumeArmedAfterTtsRef.current = false;
             setTimeout(() => {
+              if (statusRef.current === 'off') return;
               if (statusRef.current === 'armed' || armAfterSpeak) {
                 startArmedCountdown(false);
               }
@@ -372,6 +375,8 @@ export function VoiceAgentProvider({ children }) {
     clearTimeout(flushTimerRef.current);
     clearArmedTimer();
     utteranceBufferRef.current = '';
+    lastInterimRef.current = '';
+    wakeChimedForInterimRef.current = false;
     setBufferedTranscript('');
     updateStatus('off');
     updateExpecting(null);
@@ -974,6 +979,8 @@ export function VoiceAgentProvider({ children }) {
         const match = findBestMatch(cleanedText || cmd, products);
 
         if (!match) {
+          clearArmedTimer();
+          updateStatus('active');
           updateExpecting('pos_product');
           speak('¿Qué producto deseas agregar al carrito?');
           return;
@@ -989,6 +996,8 @@ export function VoiceAgentProvider({ children }) {
             finalizeCommand(res?.error || 'No se pudo agregar al carrito.');
           }
         } else {
+          clearArmedTimer();
+          updateStatus('active');
           updateDraft({ type: 'pos_add', product: match.item });
           updateExpecting('pos_qty');
           speak(`¿Cuántos ${speakableUnit(2, match.item.unit)} de ${match.item.name} deseas agregar?`);
@@ -1073,6 +1082,8 @@ export function VoiceAgentProvider({ children }) {
           return;
         }
         posBridgeRef.current?.setPaymentByVoice?.('Efectivo', '');
+        clearArmedTimer();
+        updateStatus('active');
         updateExpecting('pos_payment_amount');
         speak('Pago en efectivo seleccionado. ¿Con cuánto paga el cliente? O di exacto.');
         return;
@@ -1118,6 +1129,8 @@ export function VoiceAgentProvider({ children }) {
             finalizeCommand(res?.error || 'Error al cobrar la venta.');
           }
         } else {
+          clearArmedTimer();
+          updateStatus('active');
           updateExpecting('pos_confirm_checkout');
           speak(
             `¿Confirmas cobrar ${speakableMoney(snap.total)} con ${snap.paymentMethod}? Di sí para confirmar o cancelar.`
@@ -1212,10 +1225,22 @@ export function VoiceAgentProvider({ children }) {
           }
 
           const cleanInterim = interim.trim();
+          lastInterimRef.current = cleanInterim;
           setInterimTranscript(cleanInterim);
 
-          // If user is currently speaking mid-phrase, push back the flush timer AND refresh 5s armed timer
+          // Immediate wake-word arming even while user pauses right after saying "Suprema" or "Torito"
           if (cleanInterim) {
+            const interimWake = stripWakeWord(cleanInterim);
+            if (
+              interimWake.hasWakeWord &&
+              !wakeChimedForInterimRef.current &&
+              (statusRef.current === 'standby' || (statusRef.current === 'active' && !expectingRef.current))
+            ) {
+              wakeChimedForInterimRef.current = true;
+              startArmedCountdown(true);
+            }
+
+            // While user is still speaking, extend the utterance flush delay & refresh the 5s timer
             if (flushTimerRef.current) {
               clearTimeout(flushTimerRef.current);
               flushTimerRef.current = setTimeout(flushUtteranceBuffer, pauseDelayRef.current);
@@ -1227,18 +1252,36 @@ export function VoiceAgentProvider({ children }) {
           }
 
           if (finalStr.trim()) {
-            const combined = `${utteranceBufferRef.current} ${finalStr.trim()}`.trim();
+            const finalClean = finalStr.trim();
+            lastInterimRef.current = '';
+            const combined = `${utteranceBufferRef.current} ${finalClean}`.trim();
             const wakeCheck = stripWakeWord(combined);
 
-            // In standby, ignore non-wake noise immediately without buffering
+            // In standby, ignore non-wake background noise immediately without buffering
             if (statusRef.current === 'standby' && !wakeCheck.hasWakeWord) {
               setInterimTranscript('');
+              wakeChimedForInterimRef.current = false;
               return;
             }
 
-            // If wake word alone arrived while in standby/active, buffer briefly (pauseDelayMs)
-            // so if user continues speaking right away it stitches into one command;
-            // if they stop after "Suprema", flushUtteranceBuffer arms the 5s window!
+            // If the finalized chunk is ONLY the wake word ("Suprema" / "Torito") with no command yet:
+            // Immediately arm the 5-second command wait window (no extra wait, no lost command!)
+            if (wakeCheck.hasWakeWord && !wakeCheck.commandText && !utteranceBufferRef.current) {
+              clearTimeout(flushTimerRef.current);
+              flushTimerRef.current = null;
+              setBufferedTranscript('');
+              setInterimTranscript('');
+              const shouldChime = !wakeChimedForInterimRef.current;
+              wakeChimedForInterimRef.current = false;
+              setLastHeard(finalClean);
+              appendLog('user', finalClean);
+              startArmedCountdown(shouldChime);
+              setLastReply('Te escucho... Di tu comando (5s).');
+              appendLog('suprema', 'Suprema lista — esperando comando (5 segundos)...');
+              return;
+            }
+
+            wakeChimedForInterimRef.current = false;
             utteranceBufferRef.current = combined;
             setBufferedTranscript(combined);
             setInterimTranscript('');
@@ -1258,11 +1301,28 @@ export function VoiceAgentProvider({ children }) {
         };
 
         rec.onend = () => {
+          // Rescue single-word wake phrases ("Suprema" / "Torito") if Chrome ended before marking isFinal
+          const leftoverInterim = lastInterimRef.current;
+          lastInterimRef.current = '';
+          if (leftoverInterim && statusRef.current !== 'off') {
+            const lw = stripWakeWord(leftoverInterim);
+            if (lw.hasWakeWord && !lw.commandText) {
+              const shouldChime = !wakeChimedForInterimRef.current;
+              wakeChimedForInterimRef.current = false;
+              startArmedCountdown(shouldChime);
+              setLastReply('Te escucho... Di tu comando (5s).');
+            } else if (lw.hasWakeWord && lw.commandText) {
+              wakeChimedForInterimRef.current = false;
+              handleTranscript(leftoverInterim, { fromTypedInput: false });
+            }
+          }
+          wakeChimedForInterimRef.current = false;
+
           if (statusRef.current !== 'off') {
             clearTimeout(restartTimerRef.current);
             restartTimerRef.current = setTimeout(() => {
               if (statusRef.current !== 'off') startLoop();
-            }, 200);
+            }, 180);
           }
         };
 
@@ -1289,8 +1349,10 @@ export function VoiceAgentProvider({ children }) {
     },
     [
       SpeechRecognitionAPI,
+      appendLog,
       clearArmedTimer,
       flushUtteranceBuffer,
+      handleTranscript,
       speak,
       startArmedCountdown,
       stopMicrophone,
