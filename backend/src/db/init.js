@@ -1,5 +1,6 @@
 const { Client, Pool } = require('pg');
 const bcrypt = require('bcryptjs');
+const { CATALOG_PRODUCTS } = require('./catalogData');
 require('dotenv').config();
 
 const rawDbUrl = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/carniceria_db';
@@ -393,36 +394,27 @@ async function seedData(pool) {
   );
   const [supRes, supCerdo, supPollo, supExtras] = suppliersRes.rows.map((r) => r.id);
 
-  const productsData = [
-    ['CAR-RES-001', 'Arrachera Marinada Premium', 'Carne', 'Res', 'kg', 195.00, 289.00, 32.5, 12.0, supRes],
-    ['CAR-RES-002', 'Rib Eye Nacional Choice', 'Carne', 'Res', 'kg', 250.00, 365.00, 6.2, 10.0, supRes],
-    ['CAR-RES-003', 'Diezmillo sin Hueso', 'Carne', 'Res', 'kg', 148.00, 215.00, 48.0, 15.0, supRes],
-    ['CAR-RES-004', 'Molida Especial 90/10', 'Carne', 'Res', 'kg', 128.00, 189.00, 29.0, 15.0, supRes],
-    ['CAR-RES-005', 'Bistec de Res Suave', 'Carne', 'Res', 'kg', 142.00, 205.00, 7.5, 12.0, supRes],
-    ['CAR-RES-006', 'Costilla Cargada de Res', 'Carne', 'Res', 'kg', 135.00, 198.00, 24.0, 10.0, supRes],
-    ['CAR-RES-007', 'T-Bone Steak', 'Carne', 'Res', 'kg', 230.00, 340.00, 14.5, 8.0, supRes],
-    ['CAR-CER-001', 'Chuleta de Cerdo Natural', 'Carne', 'Cerdo', 'kg', 88.00, 132.00, 35.0, 12.0, supCerdo],
-    ['CAR-CER-002', 'Costilla de Cerdo BBQ', 'Carne', 'Cerdo', 'kg', 98.00, 149.00, 4.0, 10.0, supCerdo],
-    ['CAR-CER-003', 'Pierna de Cerdo en Trozo', 'Carne', 'Cerdo', 'kg', 82.00, 124.00, 28.0, 10.0, supCerdo],
-    ['CAR-POL-001', 'Pechuga de Pollo Sin Hueso', 'Carne', 'Pollo', 'kg', 85.00, 129.00, 41.0, 15.0, supPollo],
-    ['CAR-POL-002', 'Alitas Naturales', 'Carne', 'Pollo', 'kg', 72.00, 112.00, 19.0, 10.0, supPollo],
-    ['CAR-EMB-001', 'Chorizo Artesanal de Cerdo', 'Carne', 'Embutidos', 'kg', 92.00, 145.00, 16.5, 8.0, supCerdo],
-    ['CAR-EMB-002', 'Salchicha Polaca para Asar', 'Carne', 'Embutidos', 'paquete', 62.00, 95.00, 5.0, 10.0, supCerdo],
-    ['EXT-CAR-001', 'Carbón de Mezquite 4 kg', 'Productos Extras', 'Carbón y Asado', 'bolsa', 58.00, 95.00, 42.0, 15.0, supExtras],
-    ['EXT-SAL-001', 'Salsa Molcajeteada Verde 500ml', 'Productos Extras', 'Salsas y Condimentos', 'pza', 28.00, 52.00, 26.0, 10.0, supExtras],
-    ['EXT-SAL-002', 'Salsa Macha Artesanal 250ml', 'Productos Extras', 'Salsas y Condimentos', 'pza', 42.00, 75.00, 4.0, 8.0, supExtras],
-    ['EXT-CON-001', 'Sazonador Parrillero Premium', 'Productos Extras', 'Salsas y Condimentos', 'pza', 36.00, 68.00, 22.0, 8.0, supExtras],
-    ['EXT-TOR-001', 'Tortillas de Harina Artesanales 1kg', 'Productos Extras', 'Tortillas y Lácteos', 'paquete', 32.00, 58.00, 30.0, 12.0, supExtras],
-    ['EXT-LAC-001', 'Queso Asadero para Fundir 500g', 'Productos Extras', 'Tortillas y Lácteos', 'paquete', 55.00, 89.00, 18.0, 8.0, supExtras],
-    ['EXT-BEB-001', 'Refresco Familiar 2L', 'Productos Extras', 'Bebidas', 'pza', 24.00, 42.00, 35.0, 12.0, supExtras],
-  ];
-
+  const supMap = { res: supRes, cerdo: supCerdo, varios: supExtras };
   const insertedProducts = [];
-  for (const p of productsData) {
+  for (const [
+    sku,
+    name,
+    main_group,
+    category,
+    unit,
+    cost_price,
+    sale_price,
+    wholesale_price,
+    wholesale_min_qty,
+    stock,
+    min_stock,
+    supKey,
+  ] of CATALOG_PRODUCTS) {
     const r = await pool.query(
-      `INSERT INTO products (sku, name, main_group, category, unit, cost_price, sale_price, stock, min_stock, supplier_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-      p
+      `INSERT INTO products
+         (sku, name, main_group, category, unit, cost_price, sale_price, wholesale_price, wholesale_min_qty, stock, min_stock, supplier_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+      [sku, name, main_group, category, unit, cost_price, sale_price, wholesale_price, wholesale_min_qty, stock, min_stock, supMap[supKey] || null]
     );
     insertedProducts.push(r.rows[0]);
   }
@@ -655,26 +647,30 @@ async function seedWholesaleAndOffers(pool) {
 
   const offerCnt = await pool.query('SELECT COUNT(*)::int AS cnt FROM offers');
   if (offerCnt.rows[0].cnt === 0) {
-    const arrachera = await pool.query("SELECT id FROM products WHERE sku = 'CAR-RES-001' LIMIT 1");
-    const carbon = await pool.query("SELECT id FROM products WHERE sku = 'EXT-CAR-001' LIMIT 1");
+    const arrachera = await pool.query("SELECT id FROM products WHERE sku = 'RES-008' LIMIT 1");
+    const pastor = await pool.query("SELECT id FROM products WHERE sku = 'CER-011' LIMIT 1");
+    const carbon = await pool.query("SELECT id FROM products WHERE sku = 'VAR-003' LIMIT 1");
 
     if (arrachera.rowCount > 0) {
       await pool.query(
         `INSERT INTO offers (name, description, offer_type, discount_value, scope, product_id, min_quantity, start_date, end_date, active)
-         VALUES ('Especial Parrillero Arrachera', 'Precio especial en Arrachera Marinada Premium', 'fixed_price', 259.00, 'product', $1, 1, CURRENT_DATE - 2, CURRENT_DATE + 30, TRUE)`,
+         VALUES ('Especial Parrillero Arrachera', 'Precio especial en Arrachera de Res', 'fixed_price', 265.00, 'product', $1, 1, CURRENT_DATE - 1, CURRENT_DATE + 30, TRUE)`,
         [arrachera.rows[0].id]
       );
     }
 
-    await pool.query(
-      `INSERT INTO offers (name, description, offer_type, discount_value, scope, target_category, min_quantity, start_date, end_date, active)
-       VALUES ('Semana del Pollo Fresco 10%', '10% de descuento en toda la categoría Pollo', 'percentage', 10.00, 'category', 'Pollo', 0, CURRENT_DATE - 1, CURRENT_DATE + 20, TRUE)`
-    );
+    if (pastor.rowCount > 0) {
+      await pool.query(
+        `INSERT INTO offers (name, description, offer_type, discount_value, scope, product_id, min_quantity, start_date, end_date, active)
+         VALUES ('Promo Carne al Pastor 10%', '10% de descuento en Carne al Pastor', 'percentage', 10.00, 'product', $1, 1, CURRENT_DATE - 1, CURRENT_DATE + 20, TRUE)`,
+        [pastor.rows[0].id]
+      );
+    }
 
     if (carbon.rowCount > 0) {
       await pool.query(
         `INSERT INTO offers (name, description, offer_type, discount_value, scope, product_id, min_quantity, start_date, end_date, active)
-         VALUES ('Descuento Carbón 2+ Bolsas', '$15 menos por bolsa al llevar 2 o más', 'fixed_discount', 15.00, 'product', $1, 2, CURRENT_DATE, CURRENT_DATE + 30, TRUE)`,
+         VALUES ('Descuento Carbón 2+ Bolsas', '$12 menos por bolsa al llevar 2 o más', 'fixed_discount', 12.00, 'product', $1, 2, CURRENT_DATE, CURRENT_DATE + 30, TRUE)`,
         [carbon.rows[0].id]
       );
     }

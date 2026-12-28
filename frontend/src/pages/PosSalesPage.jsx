@@ -36,7 +36,7 @@ export default function PosSalesPage() {
   const [products, setProducts] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [activeOffers, setActiveOffers] = useState([]);
-  const [mainGroup, setMainGroup] = useState('Todos'); // 'Todos' | 'Carne' | 'Productos Extras'
+  const [mainGroup, setMainGroup] = useState('Todos'); // 'Todos' | 'Res' | 'Cerdo' | 'Varios'
   const [search, setSearch] = useState('');
   const [cart, setCart] = useState([]); // [{ product, quantity, forceWholesale?: boolean }]
   const [selectedCustomerId, setSelectedCustomerId] = useState(''); // Optional! Default = Público General
@@ -100,7 +100,13 @@ export default function PosSalesPage() {
 
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
-      if (mainGroup !== 'Todos' && p.main_group !== mainGroup) return false;
+      if (mainGroup !== 'Todos') {
+        if (mainGroup === 'Varios') {
+          if (p.category !== 'Varios' && p.main_group !== 'Productos Extras') return false;
+        } else if (p.category !== mainGroup && p.main_group !== mainGroup) {
+          return false;
+        }
+      }
       if (search.trim()) {
         const q = search.toLowerCase();
         return (
@@ -711,8 +717,9 @@ export default function PosSalesPage() {
                 <div className="inline-flex bg-stone-100 p-1 rounded-xl shrink-0">
                   {[
                     { id: 'Todos', label: 'Todos', icon: null },
-                    { id: 'Carne', label: 'Carne', icon: Beef },
-                    { id: 'Productos Extras', label: 'Extras', icon: Package },
+                    { id: 'Res', label: 'Res', icon: Beef },
+                    { id: 'Cerdo', label: 'Cerdo', icon: Beef },
+                    { id: 'Varios', label: 'Varios', icon: Package },
                   ].map((tab) => {
                     const Icon = tab.icon;
                     return (
